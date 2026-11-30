@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign up</title>
+<style>
+  /* ===== CHANGE THESE TO RESTYLE THE WHOLE PAGE ===== */
+  :root {
+    --page-bg:    #f7f7f7;   /* page background */
+    --card-bg:    #ffffff;   /* card background */
+    --accent:     #ff3d77;   /* balloon pink: button start, headings */
+    --accent-2:   #ffab0f;   /* balloon orange: button end */
+    --teal:       #55bcb8;   /* balloon teal: logo circle, links */
+    --teal-light: #99d9d5;   /* balloon strings: borders, focus */
+    --text:       #3a3a4a;   /* body text */
+    --muted:      #8a8f98;   /* small text */
+    --border:     #e3f3f2;   /* input borders */
+    --error:      #e5484d;   /* error color */
+    --radius:     14px;      /* roundness of inputs/buttons */
+    --font:       system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+
+  /* ===== LAYOUT ===== */
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    background: var(--page-bg);
+    font-family: var(--font);
+    color: var(--text);
+  }
+  .card {
+    width: 340px;
+    max-width: 92vw;
+    padding: 36px 28px;
+    background: var(--card-bg);
+    border-radius: 28px;
+    box-shadow: 0 10px 40px rgba(85, 188, 184, 0.18);
+    text-align: center;
+  }
+
+  /* ===== TOP ===== */
+  .logo {
+    width: 44px; height: 44px;
+    margin: 0 auto 22px;
+    border-radius: 50%;
+    background: var(--teal);
+    display: grid; place-items: center;
+    font-size: 22px;
+  }
+  h1 { margin: 0 0 8px; font-size: 24px; color: var(--accent); }
+  .subtitle { margin: 0 0 28px; font-size: 13px; color: var(--muted); }
+
+  /* ===== FORM ===== */
+  .field { position: relative; margin-bottom: 16px; text-align: left; }
+  .name-row { display: flex; gap: 10px; }
+  .name-row .field { flex: 1; min-width: 0; }
+  input[type="email"], input[type="password"], input[type="text"] {
+    width: 100%; height: 40px;
+    padding: 0 40px 0 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: #fff;
+    color: var(--text);
+    font: inherit; font-size: 13px;
+  }
+  input:focus { outline: none; border-color: var(--teal); box-shadow: 0 0 0 3px var(--border); }
+  .field.error input { border-color: var(--error); background: #fff5f5; }
+  .error-text { display: none; margin-top: 4px; font-size: 11px; color: var(--error); }
+  .field.error .error-text { display: block; }
+  #toggle {
+    position: absolute; right: 8px; top: 6px;
+    border: 0; background: none; cursor: pointer; font-size: 16px;
+  }
+
+  .options {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 20px; font-size: 12px;
+  }
+  .options label { display: flex; align-items: center; gap: 8px; }
+  a { color: var(--teal); text-decoration: none; font-weight: 600; }
+  a:hover { text-decoration: underline; }
+
+  /* ===== BUTTONS ===== */
+  .main-btn {
+    width: 100%; height: 40px;
+    border: 0; border-radius: var(--radius);
+    background: linear-gradient(90deg, var(--accent), var(--accent-2));
+    font: inherit; font-weight: 600; color: #fff; font-size: 13px; cursor: pointer;
+  }
+  .main-btn:hover { opacity: 0.9; }
+  .main-btn:disabled { opacity: 0.6; cursor: wait; }
+
+  #formError { display: none; margin-bottom: 12px; font-size: 12px; color: var(--error); }
+
+  .divider { margin: 24px 0 16px; font-size: 11px; color: var(--muted); }
+  .social { display: flex; gap: 10px; }
+  .social button {
+    flex: 1; height: 36px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: #fff; color: var(--text);
+    font: inherit; font-size: 12px; cursor: pointer;
+  }
+  .social button:hover { background: #f4fbfb; }
+
+  .bottom { margin: 22px 0 0; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+
+<div class="card">
+  <div class="logo">🎈</div>
+  <h1>Create account</h1>
+  <p class="subtitle">Join us, it only takes a minute</p>
+
+  <form id="form" novalidate>
+    <div class="name-row">
+      <div class="field">
+        <input type="text" id="first_name" name="first_name" placeholder="First name">
+        <div class="error-text">Enter first name</div>
+      </div>
+      <div class="field">
+        <input type="text" id="last_name" name="last_name" placeholder="Last name">
+        <div class="error-text">Enter last name</div>
+      </div>
+    </div>
+
+    <div class="field">
+      <input type="email" id="email" name="email" placeholder="Email address">
+      <div class="error-text" id="emailError">Please enter a valid email address</div>
+    </div>
+
+    <div class="field">
+      <input type="password" id="password" name="password" placeholder="Password (min 8 characters)">
+      <button type="button" id="toggle">👁</button>
+      <div class="error-text">Password must be at least 8 characters</div>
+    </div>
+
+    <div class="field">
+      <input type="password" id="confirm" name="confirm" placeholder="Confirm password">
+      <div class="error-text">Passwords do not match</div>
+    </div>
+
+    <div class="options">
+      <label><input type="checkbox" id="terms"> I agree to the <a href="#">Terms</a></label>
+    </div>
+    <div class="field" id="termsField" style="margin-top:-12px">
+      <div class="error-text">Please accept the terms</div>
+    </div>
+
+    <div id="formError"></div>
+    <button class="main-btn" id="submitBtn" type="submit">Create account</button>
+  </form>
+
+  <div class="divider">or sign up with</div>
+  <div class="social">
+    <button type="button">Google</button>
+  </div>
+
+  <p class="bottom">Already have an account? <a href="loginpage.html">Sign in</a></p>
+</div>
+
+<script>
+  var $ = function (id) { return document.getElementById(id); };
+
+  // Show / hide password
+  $("toggle").onclick = function () {
+    $("password").type = $("password").type === "password" ? "text" : "password";
+  };
+
+  // Turn an error on/off for one field
+  function check(input, isBad) {
+    input.closest(".field").classList.toggle("error", isBad);
+    return !isBad;
+  }
+
+  $("form").onsubmit = function (e) {
+    e.preventDefault();
+    $("formError").style.display = "none";
+    $("emailError").textContent = "Please enter a valid email address";
+
+    // 1. Check the form in the browser
+    var ok = true;
+    ok = check($("first_name"), $("first_name").value.trim() === "") && ok;
+    ok = check($("last_name"),  $("last_name").value.trim() === "") && ok;
+    ok = check($("email"), !/^\S+@\S+\.\S+$/.test($("email").value.trim())) && ok;
+    ok = check($("password"), $("password").value.length < 8) && ok;
+    ok = check($("confirm"), $("confirm").value !== $("password").value || $("confirm").value === "") && ok;
+    $("termsField").classList.toggle("error", !$("terms").checked);
+    ok = $("terms").checked && ok;
+    if (!ok) return;
+
+    // 2. Send it to signup.php
+    $("submitBtn").disabled = true;
+    fetch("signup.php", { method: "POST", body: new FormData($("form")) })
+      .then(function (res) { return res.json(); })
+      .then(function (data) {
+        if (data.ok) {
+          window.location = "loginpage.html";   // success: go to login
+          return;
+        }
+        // show the server's error
+        if (data.field && $(data.field)) {
+          if (data.field === "email") $("emailError").textContent = data.message;
+          check($(data.field), true);
+        } else {
+          $("formError").textContent = data.message;
+          $("formError").style.display = "block";
+        }
+        $("submitBtn").disabled = false;
+      })
+      .catch(function () {
+        $("formError").textContent = "Cannot reach the server. Is XAMPP (Apache) running?";
+        $("formError").style.display = "block";
+        $("submitBtn").disabled = false;
+      });
+  };
+</script>
+
+</body>
+</html>
