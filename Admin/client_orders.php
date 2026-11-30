@@ -1,7 +1,8 @@
 <?php
 // UI ONLY: this page is NOT connected to the database and shows no information.
 // Only logged-in admins can open this page (the guard does not use the database).
-// (Delete the two lines below if you only want to preview the design.)
+
+// (Del   ete the two lines below if you only want to preview the design.)
 require __DIR__ . "/../auth/guard.php";
 require_role("admin");   // use "staff" for the staff portal
 ?>
