@@ -16,5 +16,5 @@ session_destroy();
 // Don't let the browser keep this response either
 header("Cache-Control: no-store, no-cache, must-revalidate, max-age=0");
 
-header("Location: /capstone_final/Auth/loginpage.html");
+header("Location: /abn88/Auth/loginpage.html");
 exit;

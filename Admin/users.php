@@ -1,22 +1,54 @@
 <?php
-// Only logged-in admins can open this page.
+// Users - connected to the abn88_db database (this page connects by itself)
 require __DIR__ . "/../auth/guard.php";
 require_role("admin");
-require __DIR__ . "/../config/db.php";   // must connect to the abn88_db database
+
+// ----- DATABASE CONNECTION -----
+$pdo = new PDO(
+    "mysql:host=127.0.0.1;dbname=abn88_db;charset=utf8mb4",
+    "root",   // XAMPP default user
+    "",       // XAMPP default password (put yours here if you set one)
+    [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]
+);
 
 // ===== small helpers =====
+if (session_status() === PHP_SESSION_NONE) session_start();
 if (empty($_SESSION["csrf"])) $_SESSION["csrf"] = bin2hex(random_bytes(16));
 function h($v) { return htmlspecialchars((string)$v, ENT_QUOTES, "UTF-8"); }
 function flash($type, $text) { $_SESSION["flash"] = [$type, $text]; header("Location: users.php"); exit; }
 
+// Who is logged in? Take the id from the session; if the login did not store one,
+// find the user in the database from the other session details.
+$meId = (int)($_SESSION["user_id"] ?? $_SESSION["id"] ?? 0);
+if ($meId <= 0) {
+    $st = $pdo->prepare(
+        "SELECT user_id FROM users
+         WHERE status = 'active' AND role IN ('admin','staff')
+           AND (username = :u OR email = :e OR (TRIM(first_name) = :f AND TRIM(last_name) = :l))
+         ORDER BY role = 'admin' DESC LIMIT 1"
+    );
+    $st->execute([
+        ":u" => (string)($_SESSION["username"] ?? "\0"),
+        ":e" => (string)($_SESSION["email"] ?? "\0"),
+        ":f" => trim((string)($_SESSION["first_name"] ?? "\0")),
+        ":l" => trim((string)($_SESSION["last_name"] ?? "\0")),
+    ]);
+    $meId = (int)$st->fetchColumn();
+    if ($meId > 0) $_SESSION["user_id"] = $meId;
+}
+
 // ===== actions (activate/deactivate + add user) =====
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
-    if (!hash_equals($_SESSION["csrf"], $_POST["csrf"] ?? "")) flash("err", "Invalid request. Please try again.");
+    if (!hash_equals($_SESSION["csrf"], (string)($_POST["csrf"] ?? ""))) flash("err", "Invalid request. Please try again.");
     $action = $_POST["action"] ?? "";
 
     if ($action === "toggle") {
         $id = (int)($_POST["user_id"] ?? 0);
-        if ($id === (int)$_SESSION["user_id"]) flash("err", "You can't deactivate your own account.");
+        if ($id === $meId) flash("err", "You can't deactivate your own account.");
         $pdo->prepare("UPDATE users SET status = IF(status='active','inactive','active') WHERE user_id = ?")->execute([$id]);
         flash("ok", "User status updated.");
     }
@@ -49,7 +81,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
              VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'active', 'admin_created', ?)"
         )->execute([
             $role, $username, $email, password_hash($pass, PASSWORD_DEFAULT),
-            $first, $last, $phone !== "" ? $phone : null, (int)$_SESSION["user_id"]
+            $first, $last, $phone !== "" ? $phone : null, $meId > 0 ? $meId : null
         ]);
         flash("ok", "User added.");
     }
@@ -123,13 +155,22 @@ unset($_SESSION["flash"]);
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; padding: 0 6px 14px; }
   .brand i { width: 32px; height: 32px; border-radius: 8px; background: var(--accent); display: block; }
   .group { font-size: 10px; letter-spacing: .8px; color: var(--muted); padding: 14px 8px 6px; }
-  .sidebar a { display: flex; justify-content: space-between; padding: 9px 10px; border-radius: 8px; color: var(--text); text-decoration: none; }
+  .sidebar a { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 8px; color: var(--text); text-decoration: none; }
   .sidebar a:hover { background: var(--soft); }
   .sidebar a.active { background: var(--soft); color: var(--accent-text); font-weight: 600; }
   .badge { background: var(--soft); color: var(--accent-text); border-radius: 10px; padding: 0 7px; font-size: 11px; }
   .me { margin-top: auto; display: flex; align-items: center; gap: 10px; padding: 14px 6px 0; border-top: 1px solid var(--border); }
   .me small { display: block; color: var(--muted); font-size: 11px; }
-  .me a { margin-left: auto; padding: 4px 8px; }
+  .me a { margin-left: auto; padding: 6px; }
+
+  /* ===== SIDEBAR ICONS ===== */
+  .ico { width: 18px; height: 18px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .sidebar a .ico { color: var(--muted); transition: color .15s, transform .15s; }
+  .sidebar a:hover .ico { color: var(--accent-text); transform: scale(1.1); }
+  .sidebar a.active { box-shadow: inset 3px 0 0 var(--accent); }
+  .sidebar a.active .ico { color: var(--accent-text); }
+  .me a:hover { background: #fde8e8; color: #c0392b; }
+  .me a:hover .ico { color: #c0392b; transform: none; }
 
   /* ===== TOP BAR ===== */
   .topbar { height: 56px; background: var(--card-bg); border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; padding: 0 24px; }
@@ -193,22 +234,22 @@ unset($_SESSION["flash"]);
   <div class="brand"><i></i>ABN88 Party Needs</div>
 
   <div class="group">OVERVIEW</div>
-  <a href="dashboard.php">Dashboard</a>
+  <a href="dashboard.php"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>Dashboard</a>
 
   <div class="group">STORE</div>
-  <a href="inventory.php">Inventory</a>
-  <a href="sales.php">Sales (Store)</a>
+  <a href="inventory.php"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>Inventory</a>
+  <a href="sales.php"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>Sales (Store)</a>
 
   <div class="group">CLIENT ORDERS</div>
-  <a href="client_orders.php">Client Orders</a>
-  <a href="order_catalog.php">Order Catalog</a>
+  <a href="client_orders.php"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/></svg>Client Orders</a>
+  <a href="order_catalog.php"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>Order Catalog</a>
 
   <div class="group">MANAGEMENT</div>
-  <a href="users.php" class="active">Users</a>
-  <a href="reports.php">Reports</a>
+  <a href="users.php" class="active"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Users</a>
+  <a href="reports.php"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>Reports</a>
 
   <div class="group">ACCOUNT</div>
-  <a href="profile.php">My Profile</a>
+  <a href="profile.php"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="10" r="3"/><path d="M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662"/></svg>My Profile</a>
 
   <!-- logged-in user (comes from the PHP session) -->
   <div class="me">
@@ -217,7 +258,7 @@ unset($_SESSION["flash"]);
       <?= h(($_SESSION["first_name"] ?? "User") . " " . ($_SESSION["last_name"] ?? "")) ?>
       <small><?= h(ucfirst($_SESSION["role"] ?? "")) ?></small>
     </div>
-    <a href="../auth/logout.php" title="Log out">⎋</a>
+    <a href="../auth/logout.php" title="Log out"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></a>
   </div>
 </aside>
 
@@ -310,7 +351,7 @@ unset($_SESSION["flash"]);
                     <?php endif; ?>
                   </td>
                   <td>
-                    <?php if ((int)$u["user_id"] !== (int)$_SESSION["user_id"]): ?>
+                    <?php if ((int)$u["user_id"] !== $meId): ?>
                       <form method="post" onsubmit="return confirm('Change this user\'s status?')">
                         <input type="hidden" name="csrf" value="<?= h($_SESSION["csrf"]) ?>">
                         <input type="hidden" name="action" value="toggle">

@@ -344,13 +344,22 @@ if ($sales) {
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; padding: 0 6px 14px; }
   .brand i { width: 32px; height: 32px; border-radius: 8px; background: var(--accent); display: block; }
   .group { font-size: 10px; letter-spacing: .8px; color: var(--muted); padding: 14px 8px 6px; }
-  .sidebar a { display: flex; justify-content: space-between; padding: 9px 10px; border-radius: 8px; color: var(--text); text-decoration: none; }
+  .sidebar a { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 8px; color: var(--text); text-decoration: none; }
   .sidebar a:hover { background: var(--soft); }
   .sidebar a.active { background: var(--soft); color: var(--accent-text); font-weight: 600; }
   .badge { background: var(--soft); color: var(--accent-text); border-radius: 10px; padding: 0 7px; font-size: 11px; }
   .me { margin-top: auto; display: flex; align-items: center; gap: 10px; padding: 14px 6px 0; border-top: 1px solid var(--border); }
   .me small { display: block; color: var(--muted); font-size: 11px; }
-  .me a { margin-left: auto; padding: 4px 8px; }
+  .me a { margin-left: auto; padding: 6px; }
+
+  /* ===== SIDEBAR ICONS ===== */
+  .ico { width: 18px; height: 18px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .sidebar a .ico { color: var(--muted); transition: color .15s, transform .15s; }
+  .sidebar a:hover .ico { color: var(--accent-text); transform: scale(1.1); }
+  .sidebar a.active { box-shadow: inset 3px 0 0 var(--accent); }
+  .sidebar a.active .ico { color: var(--accent-text); }
+  .me a:hover { background: #fde8e8; color: #c0392b; }
+  .me a:hover .ico { color: #c0392b; transform: none; }
 
   /* ===== TOP BAR ===== */
   .topbar { height: 56px; background: var(--card-bg); border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; padding: 0 24px; }
@@ -423,22 +432,22 @@ if ($sales) {
   <div class="brand"><i></i>ABN88 Party Needs</div>
 
   <div class="group">OVERVIEW</div>
-  <a href="dashboard.php" class="unactive">Dashboard</a>
+  <a href="dashboard.php" class="unactive"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>Dashboard</a>
  
   <div class="group">STORE</div>
-  <a href="inventory.php" class="unactive">Inventory</a>
-  <a href="sales.php" class="active">Sales (Store)</a>
+  <a href="inventory.php" class="unactive"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>Inventory</a>
+  <a href="sales.php" class="active"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>Sales (Store)</a>
  
   <div class="group">CLIENT ORDERS</div>
-  <a href="client_orders.php" class="unactive">Client Orders</a>
-  <a href="order_catalog.php" class="unactive">Order Catalog</a>
+  <a href="client_orders.php" class="unactive"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4"/><path d="M12 16h4"/><path d="M8 11h.01"/><path d="M8 16h.01"/></svg>Client Orders</a>
+  <a href="order_catalog.php" class="unactive"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>Order Catalog</a>
  
   <div class="group">MANAGEMENT</div>
-  <a href="users.php" class="unactive">Users</a>
-  <a href="reports.php" class="unactive">Reports</a>
+  <a href="users.php" class="unactive"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Users</a>
+  <a href="reports.php" class="unactive"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>Reports</a>
  
   <div class="group">ACCOUNT</div>
-  <a href="profile.php" class="unactive">My Profile</a>
+  <a href="profile.php" class="unactive"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="10" r="3"/><path d="M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662"/></svg>My Profile</a>
 
   <!-- logged-in user (comes from the PHP session) -->
   <div class="me">
@@ -447,7 +456,7 @@ if ($sales) {
       <?= htmlspecialchars(($_SESSION["first_name"] ?? "User") . " " . ($_SESSION["last_name"] ?? "")) ?>
       <small><?= htmlspecialchars(ucfirst($_SESSION["role"] ?? "")) ?></small>
     </div>
-    <a href="../auth/logout.php" title="Log out">⎋</a>
+    <a href="../auth/logout.php" title="Log out"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></a>
   </div>
 </aside>
 
