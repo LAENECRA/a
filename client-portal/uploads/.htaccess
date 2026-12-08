@@ -1,0 +1,4 @@
+# Never run scripts from the uploads folder
+php_flag engine off
+RemoveHandler .php .phtml .php3 .php4 .php5 .phps
+Options -ExecCGI -Indexes
