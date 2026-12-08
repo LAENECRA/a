@@ -1,12 +1,25 @@
 <?php
-// UI ONLY: this page is NOT connected to the database.
-// The data below is empty, so the page shows no information.
-// Only logged-in admins can open this page (the guard does not use the database).
+// Sales (Store) - connected to the abn88_db database
 require __DIR__ . "/../auth/guard.php";
 require_role("admin");
 
 $OWN_ONLY = false;   // true = only the person's own sales   (staff)
 $CAN_VOID = true;   // true = Void button is shown          (admin)
+
+date_default_timezone_set("Asia/Manila");
+
+// ----- DATABASE CONNECTION (this page connects by itself) -----
+$pdo = new PDO(
+    "mysql:host=127.0.0.1;dbname=abn88_db;charset=utf8mb4",
+    "root",   // XAMPP default user
+    "",       // XAMPP default password (put yours here if you set one)
+    [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]
+);
+$pdo->exec("SET time_zone = '+08:00'");   // so sold_at matches Philippine time
 
 // ----- small helpers used by the page -----
 function h($v) { return htmlspecialchars((string)$v, ENT_QUOTES, "UTF-8"); }
@@ -15,18 +28,284 @@ function variant_label($r) {
     $parts = array_filter([$r["color"], $r["size"], $r["specification"]], function ($x) { return $x !== "" && $x !== null; });
     return $parts ? implode(" · ", $parts) : "Standard";
 }
-if (empty($_SESSION["csrf"])) $_SESSION["csrf"] = "ui-only";
 
-// ===== EMPTY DATA (no information is shown until you connect the database) =====
-$flash       = null;                   // e.g. ["ok", "Sale saved."]
-$today       = date("Y-m-d");
-$from        = $today;  $to = $today;  $fStatus = "";  $fStaff = 0;  $q = "";
+// ----- CSRF token (blocks fake forms from other websites) -----
+if (session_status() === PHP_SESSION_NONE) session_start();   // safety: make sure the session is running
+if (empty($_SESSION["csrf"])) {
+    $_SESSION["csrf"] = bin2hex(random_bytes(16));            // random secret kept in the session
+}
 
-$stats       = ["revenue" => 0, "tx" => 0, "units" => 0, "voided" => 0];   // the 4 cards
-$people      = [];                     // "Everyone" filter (admin page)
-$variants    = [];                     // items in the New Sale dropdown
-$sales       = [];                     // rows of the Transactions table
-$itemsBySale = [];                     // the items inside each sale
+// Who is logged in? Take the id from the session; if the login did not store one,
+// find the user in the database from the other session details.
+$meId = (int)($_SESSION["user_id"] ?? $_SESSION["id"] ?? 0);
+if ($meId <= 0) {
+    $st = $pdo->prepare(
+        "SELECT user_id FROM users
+         WHERE status = 'active' AND role IN ('admin','staff')
+           AND (username = :u OR email = :e OR (TRIM(first_name) = :f AND TRIM(last_name) = :l))
+         ORDER BY role = 'admin' DESC LIMIT 1"
+    );
+    $st->execute([
+        ":u" => (string)($_SESSION["username"] ?? "\0"),
+        ":e" => (string)($_SESSION["email"] ?? "\0"),
+        ":f" => trim((string)($_SESSION["first_name"] ?? "\0")),
+        ":l" => trim((string)($_SESSION["last_name"] ?? "\0")),
+    ]);
+    $meId = (int)$st->fetchColumn();
+    if ($meId > 0) $_SESSION["user_id"] = $meId;
+}
+
+// flash message left by the previous request (post -> redirect -> get)
+$flash = $_SESSION["flash"] ?? null;
+unset($_SESSION["flash"]);
+
+function go_back($type, $msg) {
+    $_SESSION["flash"] = [$type, $msg];
+    header("Location: " . strtok($_SERVER["REQUEST_URI"], "#"));
+    exit;
+}
+
+// =====================================================================
+//  POST: save a new sale  /  void a sale
+// =====================================================================
+if ($_SERVER["REQUEST_METHOD"] === "POST") {
+    if (!hash_equals($_SESSION["csrf"], (string)($_POST["csrf"] ?? ""))) {
+        go_back("err", "Session expired. Please try again.");
+    }
+    $action = $_POST["action"] ?? "";
+
+    // ---------- NEW SALE ----------
+    if ($action === "sale") {
+        $ids  = $_POST["variant_id"] ?? [];
+        $qtys = $_POST["qty"] ?? [];
+
+        // combine lines that picked the same item
+        $wanted = [];
+        foreach ($ids as $i => $vid) {
+            $vid = (int)$vid;
+            $qty = (int)($qtys[$i] ?? 0);
+            if ($vid > 0 && $qty > 0) $wanted[$vid] = ($wanted[$vid] ?? 0) + $qty;
+        }
+        if (!$wanted) go_back("err", "Choose at least one item.");
+
+        $customer = trim($_POST["customer_name"] ?? "");
+        $customer = $customer === "" ? null : mb_substr($customer, 0, 100);
+        $remarks  = trim($_POST["remarks"] ?? "");
+        $remarks  = $remarks === "" ? null : mb_substr($remarks, 0, 255);
+        $method   = $_POST["payment_method"] ?? "cash";
+        if (!in_array($method, ["cash", "gcash", "bank_transfer", "other"], true)) $method = "cash";
+
+        try {
+            $pdo->beginTransaction();
+
+            // lock the chosen variants so two sales cannot take the same stock
+            $in = implode(",", array_fill(0, count($wanted), "?"));
+            $st = $pdo->prepare(
+                "SELECT v.variant_id, v.stock_quantity,
+                        COALESCE(v.selling_price, p.selling_price) AS price,
+                        p.name, v.color, v.size, v.specification
+                 FROM product_variants v
+                 JOIN products p ON p.product_id = v.product_id
+                 WHERE v.variant_id IN ($in) AND v.is_active = 1 AND p.is_active = 1
+                 FOR UPDATE"
+            );
+            $st->execute(array_keys($wanted));
+            $found = [];
+            foreach ($st->fetchAll() as $r) $found[(int)$r["variant_id"]] = $r;
+
+            $total = 0;
+            foreach ($wanted as $vid => $qty) {
+                if (!isset($found[$vid])) throw new RuntimeException("An item is no longer available.");
+                $r = $found[$vid];
+                if ($qty > (int)$r["stock_quantity"]) {
+                    throw new RuntimeException("Not enough stock for " . $r["name"] . " (" . variant_label($r) . "): only " . (int)$r["stock_quantity"] . " left.");
+                }
+                $total += (float)$r["price"] * $qty;
+            }
+
+            // amount received: blank = exact payment
+            $receivedRaw = trim((string)($_POST["received"] ?? ""));
+            $received = $receivedRaw === "" ? $total : (float)$receivedRaw;
+            if ($received + 0.001 < $total) throw new RuntimeException("Amount received is less than the total.");
+
+            // insert sale (temporary receipt number, replaced right after we know sale_id)
+            $pdo->prepare(
+                "INSERT INTO sales (receipt_no, sold_by, customer_name, total_amount, amount_paid, payment_method, status, remarks)
+                 VALUES (?, ?, ?, ?, ?, ?, 'completed', ?)"
+            )->execute(["TMP-" . bin2hex(random_bytes(8)), $meId, $customer, $total, $received, $method, $remarks]);
+            $saleId = (int)$pdo->lastInsertId();
+            $receipt = sprintf("RCP-%s-%05d", date("Ymd"), $saleId);
+            $pdo->prepare("UPDATE sales SET receipt_no = ? WHERE sale_id = ?")->execute([$receipt, $saleId]);
+
+            $insItem = $pdo->prepare("INSERT INTO sale_items (sale_id, variant_id, quantity, unit_price) VALUES (?, ?, ?, ?)");
+            $updStock = $pdo->prepare("UPDATE product_variants SET stock_quantity = stock_quantity - ? WHERE variant_id = ?");
+            $insMove = $pdo->prepare(
+                "INSERT INTO stock_movements (variant_id, user_id, movement_type, quantity, quantity_before, quantity_after, sale_id, remarks)
+                 VALUES (?, ?, 'sale', ?, ?, ?, ?, ?)"
+            );
+            foreach ($wanted as $vid => $qty) {
+                $before = (int)$found[$vid]["stock_quantity"];
+                $insItem->execute([$saleId, $vid, $qty, $found[$vid]["price"]]);
+                $updStock->execute([$qty, $vid]);
+                $insMove->execute([$vid, $meId, $qty, $before, $before - $qty, $saleId, "Sale " . $receipt]);
+            }
+
+            $pdo->commit();
+            go_back("ok", "Sale saved. Receipt " . $receipt . ".");
+        } catch (RuntimeException $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            go_back("err", $e->getMessage());
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            go_back("err", "Could not save the sale. Please try again.");
+        }
+    }
+
+    // ---------- VOID A SALE (admin only) ----------
+    if ($action === "void" && $CAN_VOID) {
+        $saleId = (int)($_POST["sale_id"] ?? 0);
+        $reason = mb_substr(trim($_POST["reason"] ?? ""), 0, 255);
+        if ($saleId <= 0 || $reason === "") go_back("err", "A reason is required to void a sale.");
+
+        try {
+            $pdo->beginTransaction();
+            $st = $pdo->prepare("SELECT receipt_no, status FROM sales WHERE sale_id = ? FOR UPDATE");
+            $st->execute([$saleId]);
+            $sale = $st->fetch();
+            if (!$sale) throw new RuntimeException("Sale not found.");
+            if ($sale["status"] !== "completed") throw new RuntimeException("This sale is already voided.");
+
+            $pdo->prepare("UPDATE sales SET status = 'voided', voided_by = ?, voided_at = NOW(), void_reason = ? WHERE sale_id = ?")
+                ->execute([$meId, $reason, $saleId]);
+
+            // put the stock back
+            $items = $pdo->prepare("SELECT variant_id, quantity FROM sale_items WHERE sale_id = ?");
+            $items->execute([$saleId]);
+            $lock = $pdo->prepare("SELECT stock_quantity FROM product_variants WHERE variant_id = ? FOR UPDATE");
+            $upd  = $pdo->prepare("UPDATE product_variants SET stock_quantity = stock_quantity + ? WHERE variant_id = ?");
+            $mov  = $pdo->prepare(
+                "INSERT INTO stock_movements (variant_id, user_id, movement_type, quantity, quantity_before, quantity_after, sale_id, remarks)
+                 VALUES (?, ?, 'return', ?, ?, ?, ?, ?)"
+            );
+            foreach ($items->fetchAll() as $it) {
+                $lock->execute([$it["variant_id"]]);
+                $before = (int)$lock->fetchColumn();
+                $upd->execute([$it["quantity"], $it["variant_id"]]);
+                $mov->execute([$it["variant_id"], $meId, $it["quantity"], $before, $before + (int)$it["quantity"], $saleId, "Void " . $sale["receipt_no"] . ": " . $reason]);
+            }
+
+            $pdo->commit();
+            go_back("ok", "Sale " . $sale["receipt_no"] . " was voided and the stock was returned.");
+        } catch (RuntimeException $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            go_back("err", $e->getMessage());
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            go_back("err", "Could not void the sale. Please try again.");
+        }
+    }
+
+    go_back("err", "Unknown action.");
+}
+
+// =====================================================================
+//  GET: filters, stats, lists
+// =====================================================================
+$today = date("Y-m-d");
+$from  = $_GET["from"] ?? $today;
+$to    = $_GET["to"]   ?? $today;
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $from)) $from = $today;
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $to))   $to   = $today;
+if ($to < $from) $to = $from;
+
+$fStatus = $_GET["status"] ?? "";
+if (!in_array($fStatus, ["completed", "voided"], true)) $fStatus = "";
+$fStaff  = $OWN_ONLY ? $meId : (int)($_GET["staff"] ?? 0);
+$q       = trim($_GET["q"] ?? "");
+
+// shared WHERE (dates, person, search)
+$where  = "s.sold_at >= ? AND s.sold_at < DATE_ADD(?, INTERVAL 1 DAY)";
+$params = [$from . " 00:00:00", $to . " 00:00:00"];
+if ($fStaff > 0) { $where .= " AND s.sold_by = ?"; $params[] = $fStaff; }
+if ($q !== "")   { $where .= " AND (s.receipt_no LIKE ? OR s.customer_name LIKE ?)"; $params[] = "%$q%"; $params[] = "%$q%"; }
+
+// ----- the 4 stat cards (ignore the status filter so "Voided" always makes sense) -----
+$st = $pdo->prepare(
+    "SELECT
+        COALESCE(SUM(CASE WHEN s.status='completed' THEN s.total_amount END), 0) AS revenue,
+        SUM(s.status='completed') AS tx,
+        SUM(s.status='voided')    AS voided
+     FROM sales s WHERE $where"
+);
+$st->execute($params);
+$row = $st->fetch();
+
+$st = $pdo->prepare(
+    "SELECT COALESCE(SUM(si.quantity), 0)
+     FROM sale_items si JOIN sales s ON s.sale_id = si.sale_id
+     WHERE s.status = 'completed' AND $where"
+);
+$st->execute($params);
+
+$stats = [
+    "revenue" => (float)$row["revenue"],
+    "tx"      => (int)$row["tx"],
+    "units"   => (int)$st->fetchColumn(),
+    "voided"  => (int)$row["voided"],
+];
+
+// ----- "Everyone" filter (admin page) -----
+$people = $OWN_ONLY ? [] : $pdo->query(
+    "SELECT user_id, first_name, last_name FROM users
+     WHERE role IN ('admin','staff') AND status = 'active'
+     ORDER BY first_name, last_name"
+)->fetchAll();
+
+// ----- items in the New Sale dropdown -----
+$variants = $pdo->query(
+    "SELECT v.variant_id, p.name, v.color, v.size, v.specification, v.stock_quantity,
+            COALESCE(v.selling_price, p.selling_price) AS price
+     FROM product_variants v
+     JOIN products p ON p.product_id = v.product_id
+     WHERE v.is_active = 1 AND p.is_active = 1 AND v.stock_quantity > 0
+     ORDER BY p.name, v.color, v.size, v.specification"
+)->fetchAll();
+
+// ----- rows of the Transactions table (latest 100) -----
+$sqlWhere = $where;
+$sqlParams = $params;
+if ($fStatus !== "") { $sqlWhere .= " AND s.status = ?"; $sqlParams[] = $fStatus; }
+
+$st = $pdo->prepare(
+    "SELECT s.*,
+            CONCAT(u.first_name, ' ', u.last_name) AS seller,
+            CONCAT(vu.first_name, ' ', vu.last_name) AS voider
+     FROM sales s
+     JOIN users u ON u.user_id = s.sold_by
+     LEFT JOIN users vu ON vu.user_id = s.voided_by
+     WHERE $sqlWhere
+     ORDER BY s.sold_at DESC, s.sale_id DESC
+     LIMIT 100"
+);
+$st->execute($sqlParams);
+$sales = $st->fetchAll();
+
+// ----- the items inside each sale -----
+$itemsBySale = [];
+if ($sales) {
+    $ids = array_column($sales, "sale_id");
+    $in  = implode(",", array_fill(0, count($ids), "?"));
+    $st = $pdo->prepare(
+        "SELECT si.sale_id, si.quantity, si.subtotal, p.name, v.color, v.size, v.specification
+         FROM sale_items si
+         JOIN product_variants v ON v.variant_id = si.variant_id
+         JOIN products p ON p.product_id = v.product_id
+         WHERE si.sale_id IN ($in)
+         ORDER BY si.sale_item_id"
+    );
+    $st->execute($ids);
+    foreach ($st->fetchAll() as $li) $itemsBySale[$li["sale_id"]][] = $li;
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -178,7 +457,6 @@ $itemsBySale = [];                     // the items inside each sale
   <div class="topbar">
     <input type="search" placeholder="Search anything...">
     <span class="spacer"></span>
-    <button class="btn">+ New Appointment</button>
     <div class="avatar"><?= strtoupper(substr($_SESSION["first_name"] ?? "U", 0, 1)) ?></div>
   </div>
 
@@ -262,7 +540,7 @@ $itemsBySale = [];                     // the items inside each sale
                   <?php if ($CAN_VOID): ?>
                     <td>
                       <?php if ($s["status"] === "completed"): ?>
-                        <form method="post" onsubmit="var r = prompt('Reason for voiding this sale?'); if (r) alert('UI only: not connected to the database yet.'); return false;">
+                        <form method="post" onsubmit="var r = prompt('Reason for voiding this sale?'); if (!r) return false; this.reason.value = r; return true;">
                           <input type="hidden" name="csrf" value="<?= h($_SESSION["csrf"]) ?>">
                           <input type="hidden" name="action" value="void">
                           <input type="hidden" name="sale_id" value="<?= (int)$s["sale_id"] ?>">
@@ -286,7 +564,7 @@ $itemsBySale = [];                     // the items inside each sale
       <div class="col">
         <div class="card">
           <h3>New Sale</h3><p class="sub">Choose the items, then save. Stock is deducted automatically</p>
-          <form class="form" method="post" id="saleForm" onsubmit="alert('UI only: not connected to the database yet.'); return false;">
+          <form class="form" method="post" id="saleForm">
             <input type="hidden" name="csrf" value="<?= h($_SESSION["csrf"]) ?>">
             <input type="hidden" name="action" value="sale">
 

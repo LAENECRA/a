@@ -1,9 +1,237 @@
 <?php
-// UI ONLY: this page is NOT connected to the database and shows no information.
-// Only logged-in admins can open this page (the guard does not use the database).
-// (Delete the two lines below if you only want to preview the design.)
+// Reports - connected to the abn88_db database
 require __DIR__ . "/../auth/guard.php";
 require_role("admin");   // use "staff" for the staff portal
+
+date_default_timezone_set("Asia/Manila");
+
+// ----- DATABASE CONNECTION (this page connects by itself) -----
+$pdo = new PDO(
+    "mysql:host=127.0.0.1;dbname=abn88_db;charset=utf8mb4",
+    "root",   // XAMPP default user
+    "",       // XAMPP default password (put yours here if you set one)
+    [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]
+);
+$pdo->exec("SET time_zone = '+08:00'");   // so dates match Philippine time
+
+// ===== CHANGE THESE TO TUNE "FAST" AND "SLOW" MOVING (units sold per day) =====
+const FAST_PER_DAY = 1.0;   // this many per day or more = fast moving
+const SLOW_PER_DAY = 0.2;   // less than this per day (including none) = slow moving
+
+// ----- small helpers used by the page -----
+function h($v) { return htmlspecialchars((string)$v, ENT_QUOTES, "UTF-8"); }
+function peso($v) { return "₱" . number_format((float)$v, 2); }
+function label($v) { return ucwords(str_replace("_", " ", (string)$v)); }
+function variant_label($r) {
+    $parts = array_filter([$r["color"], $r["size"], $r["specification"]], function ($x) { return $x !== "" && $x !== null; });
+    return $parts ? implode(" · ", $parts) : "Standard";
+}
+function short_peso($v) {
+    if ($v >= 1000000) return "₱" . round($v / 1000000, 1) . "M";
+    if ($v >= 1000)    return "₱" . round($v / 1000, 1) . "k";
+    return "₱" . round($v);
+}
+
+// =====================================================================
+//  The dates chosen
+// =====================================================================
+$today = date("Y-m-d");
+$from  = $_GET["from"] ?? $today;
+$to    = $_GET["to"]   ?? $today;
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $from)) $from = $today;
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $to))   $to   = $today;
+if ($to < $from) $to = $from;
+
+$days = (int)round((strtotime($to) - strtotime($from)) / 86400) + 1;
+$note = null;
+if ($days > 366) {                        // keep the report quick: one year at most
+    $to   = date("Y-m-d", strtotime($from . " +365 days"));
+    $days = 366;
+    $note = "The report is limited to one year, so it ends on " . date("M j, Y", strtotime($to)) . ".";
+}
+
+// the dates as a database range: from 00:00 of the first day up to the end of the last day
+$range = [$from . " 00:00:00", $to . " 00:00:00"];
+$inRange = function ($col) { return "$col >= ? AND $col < DATE_ADD(?, INTERVAL 1 DAY)"; };
+
+// =====================================================================
+//  The 4 stat cards
+// =====================================================================
+$st = $pdo->prepare(
+    "SELECT COALESCE(SUM(CASE WHEN status = 'completed' THEN total_amount END), 0) AS revenue,
+            COALESCE(SUM(status = 'voided'), 0) AS voided
+     FROM sales WHERE " . $inRange("sold_at")
+);
+$st->execute($range);
+$sales = $st->fetch();
+
+$st = $pdo->prepare(
+    "SELECT COALESCE(SUM(si.quantity), 0)
+     FROM sale_items si JOIN sales s ON s.sale_id = si.sale_id
+     WHERE s.status = 'completed' AND " . $inRange("s.sold_at")
+);
+$st->execute($range);
+$unitsSold = (int)$st->fetchColumn();
+
+$st = $pdo->prepare("SELECT COALESCE(SUM(amount), 0) FROM payments WHERE order_id IS NOT NULL AND " . $inRange("paid_at"));
+$st->execute($range);
+$orderPayments = (float)$st->fetchColumn();
+
+// =====================================================================
+//  Sales by day (by month when the dates cover more than 62 days)
+// =====================================================================
+$byMonth = $days > 62;
+$fmt = $byMonth ? "%Y-%m" : "%Y-%m-%d";
+$st = $pdo->prepare(
+    "SELECT DATE_FORMAT(sold_at, '$fmt') AS k, SUM(total_amount) AS total
+     FROM sales WHERE status = 'completed' AND " . $inRange("sold_at") . "
+     GROUP BY k"
+);
+$st->execute($range);
+$totals = [];
+foreach ($st->fetchAll() as $r) $totals[$r["k"]] = (float)$r["total"];
+
+$points = [];   // [label => total], every day (or month) of the range, even with no sales
+if ($byMonth) {
+    $cur = strtotime(date("Y-m-01", strtotime($from)));
+    $end = strtotime(date("Y-m-01", strtotime($to)));
+    while ($cur <= $end) {
+        $points[date("M Y", $cur)] = $totals[date("Y-m", $cur)] ?? 0;
+        $cur = strtotime("+1 month", $cur);
+    }
+} else {
+    for ($i = 0; $i < $days; $i++) {
+        $t = strtotime($from . " +$i days");
+        $points[date("M j", $t)] = $totals[date("Y-m-d", $t)] ?? 0;
+    }
+}
+
+// =====================================================================
+//  Items: top selling, fast and slow moving
+// =====================================================================
+$st = $pdo->prepare(
+    "SELECT p.name, v.color, v.size, v.specification, v.stock_quantity, COALESCE(x.sold, 0) AS sold
+     FROM product_variants v
+     JOIN products p ON p.product_id = v.product_id
+     LEFT JOIN (
+        SELECT si.variant_id, SUM(si.quantity) AS sold
+        FROM sale_items si JOIN sales s ON s.sale_id = si.sale_id
+        WHERE s.status = 'completed' AND " . $inRange("s.sold_at") . "
+        GROUP BY si.variant_id
+     ) x ON x.variant_id = v.variant_id
+     WHERE v.is_active = 1 AND p.is_active = 1"
+);
+$st->execute($range);
+$rates = $st->fetchAll();
+foreach ($rates as &$r) $r["per_day"] = (int)$r["sold"] / $days;
+unset($r);
+
+// top selling: most units sold
+$top = array_values(array_filter($rates, function ($r) { return (int)$r["sold"] > 0; }));
+usort($top, function ($a, $b) { return $b["sold"] <=> $a["sold"]; });
+$top = array_slice($top, 0, 10);
+
+// fast: the 5 quickest sellers at or above the fast rate
+$fast = array_values(array_filter($rates, function ($r) { return $r["per_day"] >= FAST_PER_DAY; }));
+usort($fast, function ($a, $b) { return $b["per_day"] <=> $a["per_day"]; });
+$fast = array_slice($fast, 0, 5);
+
+// slow: the 5 slowest below the slow rate (most stock sitting on the shelf first among ties)
+$slow = array_values(array_filter($rates, function ($r) { return $r["per_day"] < SLOW_PER_DAY; }));
+usort($slow, function ($a, $b) {
+    return [$a["per_day"], -$a["stock_quantity"]] <=> [$b["per_day"], -$b["stock_quantity"]];
+});
+$slow = array_slice($slow, 0, 5);
+
+// =====================================================================
+//  Low and out of stock (right now, not tied to the dates)
+// =====================================================================
+$lowStock = $pdo->query(
+    "SELECT p.name, v.color, v.size, v.specification, v.stock_quantity, v.low_stock_threshold
+     FROM product_variants v JOIN products p ON p.product_id = v.product_id
+     WHERE v.is_active = 1 AND p.is_active = 1 AND v.stock_quantity <= v.low_stock_threshold
+     ORDER BY v.stock_quantity, p.name
+     LIMIT 20"
+)->fetchAll();
+
+// =====================================================================
+//  Sales by staff
+// =====================================================================
+$st = $pdo->prepare(
+    "SELECT CONCAT(u.first_name, ' ', u.last_name) AS name, COUNT(*) AS n, SUM(s.total_amount) AS total
+     FROM sales s JOIN users u ON u.user_id = s.sold_by
+     WHERE s.status = 'completed' AND " . $inRange("s.sold_at") . "
+     GROUP BY s.sold_by, u.first_name, u.last_name
+     ORDER BY total DESC"
+);
+$st->execute($range);
+$byStaff = $st->fetchAll();
+
+// =====================================================================
+//  Client orders by status (orders placed in the dates chosen)
+// =====================================================================
+$st = $pdo->prepare(
+    "SELECT status, COUNT(*) AS n, COALESCE(SUM(total_amount), 0) AS total
+     FROM orders WHERE " . $inRange("created_at") . "
+     GROUP BY status"
+);
+$st->execute($range);
+$ordersByStatus = [];
+foreach ($st->fetchAll() as $r) $ordersByStatus[$r["status"]] = $r;
+$flow = ["pending", "confirmed", "in_production", "ready_for_pickup", "completed", "cancelled"];
+$orderRows = [];
+$orderCount = 0; $orderValue = 0.0;
+foreach ($flow as $s) {
+    if (isset($ordersByStatus[$s])) {
+        $orderRows[] = ["status" => $s, "n" => (int)$ordersByStatus[$s]["n"], "total" => (float)$ordersByStatus[$s]["total"]];
+        $orderCount += (int)$ordersByStatus[$s]["n"];
+        $orderValue += (float)$ordersByStatus[$s]["total"];
+    }
+}
+
+// =====================================================================
+//  Chart: draw the bars as SVG
+// =====================================================================
+function sales_chart($points) {
+    $max = max($points);
+    if (!$points || $max <= 0) {
+        return '<svg viewBox="0 0 600 225" style="width:100%;height:auto;display:block" role="img" aria-label="No sales in these dates">'
+             . '<g stroke="#e1efee"><line x1="10" x2="590" y1="20" y2="20"/><line x1="10" x2="590" y1="65" y2="65"/><line x1="10" x2="590" y1="110" y2="110"/><line x1="10" x2="590" y1="155" y2="155"/><line x1="10" x2="590" y1="200" y2="200"/></g>'
+             . '<text x="300" y="115" text-anchor="middle" font-size="12" fill="#6e7a79">No sales in these dates</text></svg>';
+    }
+    $mag = pow(10, floor(log10($max)));
+    $top = ceil($max / $mag) * $mag;                    // a tidy number above the biggest day
+    $x0 = 60; $x1 = 590; $y0 = 20; $y1 = 200;
+    $n = count($points);
+    $slot = ($x1 - $x0) / $n;
+    $barW = min(40, $slot * 0.7);
+    $step = max(1, (int)ceil($n / 8));                  // at most about 8 labels under the bars
+
+    $svg = '<svg viewBox="0 0 600 225" style="width:100%;height:auto;display:block" role="img" aria-label="Sales by day chart">';
+    for ($i = 0; $i <= 4; $i++) {
+        $y = $y0 + ($y1 - $y0) / 4 * $i;
+        $val = $top * (1 - $i / 4);
+        $svg .= '<line x1="' . $x0 . '" x2="' . $x1 . '" y1="' . $y . '" y2="' . $y . '" stroke="#e1efee"/>';
+        $svg .= '<text x="' . ($x0 - 6) . '" y="' . ($y + 3) . '" text-anchor="end" font-size="10" fill="#6e7a79">' . h(short_peso($val)) . '</text>';
+    }
+    $i = 0;
+    foreach ($points as $lbl => $v) {
+        $bh = ($v / $top) * ($y1 - $y0);
+        $x  = $x0 + $slot * $i + ($slot - $barW) / 2;
+        if ($v > 0) {
+            $svg .= '<rect x="' . round($x, 1) . '" y="' . round($y1 - $bh, 1) . '" width="' . round($barW, 1) . '" height="' . round($bh, 1) . '" rx="3" fill="#55bcb8"><title>' . h($lbl . ": " . peso($v)) . '</title></rect>';
+        }
+        if ($i % $step === 0) {
+            $svg .= '<text x="' . round($x + $barW / 2, 1) . '" y="217" text-anchor="middle" font-size="10" fill="#6e7a79">' . h($lbl) . '</text>';
+        }
+        $i++;
+    }
+    return $svg . '</svg>';
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -65,66 +293,40 @@ require_role("admin");   // use "staff" for the staff portal
   .welcome { color: var(--muted); margin: 0 0 20px; }
 
   .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 16px; }
-  .stat { padding-bottom: 0; overflow: hidden; position: relative; }
+  .stat { position: relative; }
   .stat small { color: var(--muted); }
   .stat .value { font-size: 22px; font-weight: 700; margin: 4px 0 6px; }
   .stat .icon { position: absolute; right: 16px; top: 16px; width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; font-size: 15px; }
-  .up { color: var(--green); font-size: 12px; font-weight: 600; }
-  .spark { display: block; width: calc(100% + 36px); height: 36px; margin: 8px -18px 0; }
 
   .row { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 16px; }
 
-  /* ===== PATIENT VISITS CHART ===== */
-  #chart { width: 100%; height: auto; display: block; }
-  .key { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 6px; }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
-
-  /* ===== DEPARTMENT DONUT (change the % numbers to change the slices) ===== */
-  .donut-box { position: relative; width: 150px; height: 150px; margin: 0 auto 16px; }
-  .donut {
-    width: 100%; height: 100%; border-radius: 50%;
-    background: conic-gradient(var(--accent) 0 35%, var(--teal) 35% 55%, var(--green) 55% 73%, var(--purple) 73% 88%, var(--amber) 88% 100%);
-    -webkit-mask: radial-gradient(circle, transparent 56%, #000 57%);
-            mask: radial-gradient(circle, transparent 56%, #000 57%);
-  }
-  .center { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
-  .center b { font-size: 20px; }
-  .center small { color: var(--muted); font-size: 11px; }
-  .legend div { display: flex; justify-content: space-between; padding: 4px 0; }
-
-  /* ===== LISTS (appointments + activity) ===== */
-  .item { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border); }
-  .item:first-of-type { border-top: 0; }
-  .item .time { width: 64px; font-weight: 600; }
-  .item small { display: block; color: var(--muted); }
-  .item .tag { margin-left: auto; font-size: 11px; padding: 3px 9px; border-radius: 10px; background: var(--soft); color: var(--accent-text); }
-  .item .tag.ok { background: #dcf5e5; color: var(--green); }
-  .pulse { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-
   /* ===== PAGE ADDITIONS (same colours, only new parts) ===== */
   .filters { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
-  .filters input, .filters select, .form input, .form select, .form textarea { height: 34px; border: 1px solid var(--border); background: #fff; border-radius: 8px; padding: 0 10px; font: inherit; color: var(--text); }
-  .form textarea { height: 64px; padding: 8px 10px; resize: vertical; }
-  .filters input[type="search"] { flex: 1; min-width: 140px; }
-  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--soft); }
+  .filters input { height: 34px; border: 1px solid var(--border); background: #fff; border-radius: 8px; padding: 0 10px; font: inherit; color: var(--text); }
+  input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--soft); }
   .btn.ghost { background: var(--soft); color: var(--accent-text); }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; }
   th { text-align: left; font-size: 11px; color: var(--muted); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
   td { padding: 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  td small { display: block; color: var(--muted); font-size: 11px; }
+  tr.total td { font-weight: 700; border-bottom: 0; }
+  .num { text-align: right; white-space: nowrap; }
+  th.num { text-align: right; }
   .empty { text-align: center; color: var(--muted); padding: 22px 0; }
-  .col { display: grid; gap: 16px; align-content: start; min-width: 0; }
   .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-  .mini { margin: 10px 0 0; font-size: 12px; color: var(--muted); font-weight: 600; }
-  .form { display: grid; gap: 10px; }
-  .form label { font-size: 12px; font-weight: 600; margin-bottom: -4px; }
-  .form input, .form select, .form textarea { width: 100%; }
-  .form input[type="checkbox"] { width: auto; height: auto; }
-  .check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
-  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .two > div { display: grid; gap: 4px; }
+  .period { color: var(--muted); font-size: 12px; margin: -8px 0 14px; }
+  .note { background: #fdf0d5; color: #b7791f; padding: 8px 12px; border-radius: 10px; margin-bottom: 14px; font-weight: 600; }
+
+  .pill { font-size: 11px; padding: 3px 9px; border-radius: 10px; white-space: nowrap; background: var(--soft); color: var(--accent-text); }
+  .pill.fast, .pill.completed { background: #dcf5e5; color: var(--green); }
+  .pill.slow, .pill.low, .pill.pending { background: #fdf0d5; color: #b7791f; }
+  .pill.out, .pill.cancelled { background: #fde8e8; color: #c0392b; }
+  .pill.confirmed { background: #d9f2ef; color: var(--teal); }
+  .pill.in_production { background: #ece9fd; color: #6a5bd8; }
+
   @media (max-width: 1000px) { .row3 { grid-template-columns: 1fr; } }
-  @media print { .sidebar, .topbar, .filters { display: none; } body { background: #fff; } }
+  @media print { .sidebar, .topbar, .filters { display: none; } body { background: #fff; } .content { padding: 0; } }
 
   /* ===== SMALL SCREENS ===== */
   @media (max-width: 1000px) { .stats { grid-template-columns: 1fr 1fr; } .row { grid-template-columns: 1fr; } }
@@ -139,19 +341,19 @@ require_role("admin");   // use "staff" for the staff portal
 
   <div class="group">OVERVIEW</div>
   <a href="dashboard.php" class="unactive">Dashboard</a>
- 
+
   <div class="group">STORE</div>
   <a href="inventory.php" class="unactive">Inventory</a>
   <a href="sales.php" class="unactive">Sales (Store)</a>
- 
+
   <div class="group">CLIENT ORDERS</div>
   <a href="client_orders.php" class="unactive">Client Orders</a>
   <a href="order_catalog.php" class="unactive">Order Catalog</a>
- 
+
   <div class="group">MANAGEMENT</div>
   <a href="users.php" class="unactive">Users</a>
   <a href="reports.php" class="active">Reports</a>
- 
+
   <div class="group">ACCOUNT</div>
   <a href="profile.php" class="unactive">My Profile</a>
 
@@ -172,42 +374,112 @@ require_role("admin");   // use "staff" for the staff portal
   <div class="topbar">
     <input type="search" placeholder="Search anything...">
     <span class="spacer"></span>
-    <button class="btn">+ New Appointment</button>
     <div class="avatar"><?= strtoupper(substr($_SESSION["first_name"] ?? "U", 0, 1)) ?></div>
   </div>
 
-  <!-- UI ONLY: nothing on this page is connected to the database, and no information is shown -->
   <div class="content">
     <h1>Reports</h1>
     <p class="welcome">Sales, stock and client order summaries for the dates you choose.</p>
 
-    <form class="filters" onsubmit="return false">
-      <input type="date" value="<?= date('Y-m-d') ?>" aria-label="From"> <input type="date" value="<?= date('Y-m-d') ?>" aria-label="To">
+    <form class="filters" method="get">
+      <input type="date" name="from" value="<?= h($from) ?>" aria-label="From"> <input type="date" name="to" value="<?= h($to) ?>" aria-label="To">
       <button class="btn ghost" type="submit">Generate</button>
       <button class="btn" type="button" onclick="window.print()">Print</button>
     </form>
 
+    <p class="period">Report for <b><?= h(date("M j, Y", strtotime($from))) ?></b> to <b><?= h(date("M j, Y", strtotime($to))) ?></b> (<?= $days ?> day<?= $days === 1 ? "" : "s" ?>)</p>
+    <?php if ($note): ?><div class="note"><?= h($note) ?></div><?php endif; ?>
+
     <div class="stats">
-      <div class="card stat"><small>Store Sales</small><div class="value">₱0.00</div><span class="icon" style="background:var(--soft)">💰</span></div>
-      <div class="card stat"><small>Client Order Payments</small><div class="value">₱0.00</div><span class="icon" style="background:#d9f2ef">💳</span></div>
-      <div class="card stat"><small>Items Sold</small><div class="value">0</div><span class="icon" style="background:#dcf5e5">📦</span></div>
-      <div class="card stat"><small>Voided Sales</small><div class="value">0</div><span class="icon" style="background:#fde8e8">🚫</span></div>
+      <div class="card stat"><small>Store Sales</small><div class="value"><?= peso($sales["revenue"]) ?></div><span class="icon" style="background:var(--soft)">💰</span></div>
+      <div class="card stat"><small>Client Order Payments</small><div class="value"><?= peso($orderPayments) ?></div><span class="icon" style="background:#d9f2ef">💳</span></div>
+      <div class="card stat"><small>Items Sold</small><div class="value"><?= $unitsSold ?></div><span class="icon" style="background:#dcf5e5">📦</span></div>
+      <div class="card stat"><small>Voided Sales</small><div class="value"><?= (int)$sales["voided"] ?></div><span class="icon" style="background:#fde8e8">🚫</span></div>
     </div>
 
     <div class="row">
-      <div class="card"><h3>Sales by Day</h3><p class="sub">Store sales total per day</p><svg viewBox="0 0 600 220" style="width:100%;height:auto;display:block" role="img" aria-label="Empty chart"><g stroke="#e1efee"><line x1="10" x2="590" y1="20" y2="20"/><line x1="10" x2="590" y1="65" y2="65"/><line x1="10" x2="590" y1="110" y2="110"/><line x1="10" x2="590" y1="155" y2="155"/><line x1="10" x2="590" y1="200" y2="200"/></g><text x="300" y="115" text-anchor="middle" font-size="12" fill="#6e7a79">No data yet</text></svg></div>
-      <div class="card"><h3>Top Selling Items</h3><p class="sub">Most units sold</p><div class="table-wrap"><table><thead><tr><th>Item</th><th>Sold</th></tr></thead><tbody><tr><td colspan="2" class="empty">No sales yet.</td></tr></tbody></table></div></div>
+      <div class="card">
+        <h3>Sales by <?= $byMonth ? "Month" : "Day" ?></h3><p class="sub">Store sales total per <?= $byMonth ? "month" : "day" ?> (voided sales not counted)</p>
+        <?= sales_chart($points) ?>
+      </div>
+
+      <div class="card">
+        <h3>Top Selling Items</h3><p class="sub">Most units sold</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Item</th><th class="num">Sold</th></tr></thead>
+          <tbody>
+            <?php foreach ($top as $r): ?>
+              <tr><td><?= h($r["name"]) ?><small><?= h(variant_label($r)) ?></small></td><td class="num"><b><?= (int)$r["sold"] ?></b></td></tr>
+            <?php endforeach; ?>
+            <?php if (!$top): ?><tr><td colspan="2" class="empty">No sales yet.</td></tr><?php endif; ?>
+          </tbody>
+        </table></div>
+      </div>
     </div>
 
     <div class="row3">
-      <div class="card"><h3>Fast and Slow Moving</h3><p class="sub">From the rate of sale</p><div class="table-wrap"><table><thead><tr><th>Item</th><th>Sold / day</th><th>Movement</th></tr></thead><tbody><tr><td colspan="3" class="empty">No sales yet.</td></tr></tbody></table></div></div>
-      <div class="card"><h3>Low and Out of Stock</h3><p class="sub">Items to restock</p><div class="table-wrap"><table><thead><tr><th>Item</th><th>Stock</th><th>Status</th></tr></thead><tbody><tr><td colspan="3" class="empty">Nothing to restock.</td></tr></tbody></table></div></div>
-      <div class="card"><h3>Sales by Staff</h3><p class="sub">Who recorded the sales</p><div class="table-wrap"><table><thead><tr><th>Name</th><th>Sales</th><th>Total</th></tr></thead><tbody><tr><td colspan="3" class="empty">No sales yet.</td></tr></tbody></table></div></div>
+      <div class="card">
+        <h3>Fast and Slow Moving</h3><p class="sub">From the rate of sale (fast: <?= h(FAST_PER_DAY) ?>+ a day, slow: under <?= h(SLOW_PER_DAY) ?> a day)</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Item</th><th class="num">Sold / day</th><th>Movement</th></tr></thead>
+          <tbody>
+            <?php foreach ($fast as $r): ?>
+              <tr><td><?= h($r["name"]) ?><small><?= h(variant_label($r)) ?></small></td><td class="num"><?= number_format($r["per_day"], 2) ?></td><td><span class="pill fast">Fast</span></td></tr>
+            <?php endforeach; ?>
+            <?php foreach ($slow as $r): ?>
+              <tr><td><?= h($r["name"]) ?><small><?= h(variant_label($r)) ?> · <?= (int)$r["stock_quantity"] ?> in stock</small></td><td class="num"><?= number_format($r["per_day"], 2) ?></td><td><span class="pill slow">Slow</span></td></tr>
+            <?php endforeach; ?>
+            <?php if (!$fast && !$slow): ?><tr><td colspan="3" class="empty">No sales yet.</td></tr><?php endif; ?>
+          </tbody>
+        </table></div>
+      </div>
+
+      <div class="card">
+        <h3>Low and Out of Stock</h3><p class="sub">Items to restock (as of now)</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Item</th><th class="num">Stock</th><th>Status</th></tr></thead>
+          <tbody>
+            <?php foreach ($lowStock as $r): $out = (int)$r["stock_quantity"] <= 0; ?>
+              <tr>
+                <td><?= h($r["name"]) ?><small><?= h(variant_label($r)) ?></small></td>
+                <td class="num"><?= (int)$r["stock_quantity"] ?></td>
+                <td><span class="pill <?= $out ? "out" : "low" ?>"><?= $out ? "Out of stock" : "Low" ?></span></td>
+              </tr>
+            <?php endforeach; ?>
+            <?php if (!$lowStock): ?><tr><td colspan="3" class="empty">Nothing to restock.</td></tr><?php endif; ?>
+          </tbody>
+        </table></div>
+      </div>
+
+      <div class="card">
+        <h3>Sales by Staff</h3><p class="sub">Who recorded the sales</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Name</th><th class="num">Sales</th><th class="num">Total</th></tr></thead>
+          <tbody>
+            <?php foreach ($byStaff as $r): ?>
+              <tr><td><?= h($r["name"]) ?></td><td class="num"><?= (int)$r["n"] ?></td><td class="num"><?= peso($r["total"]) ?></td></tr>
+            <?php endforeach; ?>
+            <?php if (!$byStaff): ?><tr><td colspan="3" class="empty">No sales yet.</td></tr><?php endif; ?>
+          </tbody>
+        </table></div>
+      </div>
     </div>
 
     <div class="card">
-      <h3>Client Orders by Status</h3><p class="sub">How many orders are at each stage</p>
-      <div class="table-wrap"><table><thead><tr><th>Status</th><th>Orders</th><th>Total value</th></tr></thead><tbody><tr><td colspan="3" class="empty">No client orders yet.</td></tr></tbody></table></div>
+      <h3>Client Orders by Status</h3><p class="sub">How many orders placed in these dates are at each stage</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Status</th><th class="num">Orders</th><th class="num">Total value</th></tr></thead>
+        <tbody>
+          <?php foreach ($orderRows as $r): ?>
+            <tr><td><span class="pill <?= h($r["status"]) ?>"><?= h(label($r["status"])) ?></span></td><td class="num"><?= $r["n"] ?></td><td class="num"><?= peso($r["total"]) ?></td></tr>
+          <?php endforeach; ?>
+          <?php if ($orderRows): ?>
+            <tr class="total"><td>Total</td><td class="num"><?= $orderCount ?></td><td class="num"><?= peso($orderValue) ?></td></tr>
+          <?php else: ?>
+            <tr><td colspan="3" class="empty">No client orders yet.</td></tr>
+          <?php endif; ?>
+        </tbody>
+      </table></div>
     </div>
   </div>
 </div>

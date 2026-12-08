@@ -1,10 +1,25 @@
 <?php
-// Only logged-in admins can open this page.
+// Inventory - connected to the abn88_db database (this page connects by itself)
 require __DIR__ . "/../auth/guard.php";
-require_role("admin");
-require __DIR__ . "/../config/db.php";
+require_role("admin");   // use "staff" for the staff portal
+
+date_default_timezone_set("Asia/Manila");
+
+// ----- DATABASE CONNECTION -----
+$pdo = new PDO(
+    "mysql:host=127.0.0.1;dbname=abn88_db;charset=utf8mb4",
+    "root",   // XAMPP default user
+    "",       // XAMPP default password (put yours here if you set one)
+    [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]
+);
+$pdo->exec("SET time_zone = '+08:00'");   // so dates match Philippine time
 
 // ===== small helpers =====
+if (session_status() === PHP_SESSION_NONE) session_start();
 if (empty($_SESSION["csrf"])) $_SESSION["csrf"] = bin2hex(random_bytes(16));
 function h($v) { return htmlspecialchars((string)$v, ENT_QUOTES, "UTF-8"); }
 function peso($v) { return "₱" . number_format((float)$v, 2); }
@@ -14,7 +29,37 @@ function variant_label($r) {
     return $parts ? implode(" · ", $parts) : "Standard";
 }
 
+// Who is logged in? Take the id from the session; if the login did not store one,
+// find the user in the database from the other session details.
+$meId = (int)($_SESSION["user_id"] ?? $_SESSION["id"] ?? 0);
+if ($meId <= 0) {
+    $st = $pdo->prepare(
+        "SELECT user_id FROM users
+         WHERE status = 'active' AND role IN ('admin','staff')
+           AND (username = :u OR email = :e OR (TRIM(first_name) = :f AND TRIM(last_name) = :l))
+         ORDER BY role = 'admin' DESC LIMIT 1"
+    );
+    $st->execute([
+        ":u" => (string)($_SESSION["username"] ?? "\0"),
+        ":e" => (string)($_SESSION["email"] ?? "\0"),
+        ":f" => trim((string)($_SESSION["first_name"] ?? "\0")),
+        ":l" => trim((string)($_SESSION["last_name"] ?? "\0")),
+    ]);
+    $meId = (int)$st->fetchColumn();
+    if ($meId > 0) $_SESSION["user_id"] = $meId;
+}
+
 // ===== shop settings for the low-stock rule (table: shop_settings) =====
+// The table is not in the original database dump, so the page creates it if it is missing.
+try {
+    $pdo->exec(
+        "CREATE TABLE IF NOT EXISTS shop_settings (
+            setting_key   VARCHAR(50)  NOT NULL PRIMARY KEY,
+            setting_value VARCHAR(255) NOT NULL
+         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+    );
+} catch (PDOException $e) { /* no permission to create it: the defaults below are used */ }
+
 $buffer = 7;    // buffer days: how many days of stock the shop wants to keep
 $window = 30;   // look-back days used to measure the rate of sale
 try {
@@ -22,13 +67,14 @@ try {
         if ($st["setting_key"] === "buffer_days")        $buffer = max(1, (int)$st["setting_value"]);
         if ($st["setting_key"] === "sales_window_days")  $window = max(7, (int)$st["setting_value"]);
     }
-} catch (PDOException $e) { /* table not created yet: the defaults above are used */ }
+} catch (PDOException $e) { /* table not available: the defaults above are used */ }
 
 // ===== actions =====
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
-    if (!hash_equals($_SESSION["csrf"], $_POST["csrf"] ?? "")) flash("err", "Invalid request. Please try again.");
+    if (!hash_equals($_SESSION["csrf"], (string)($_POST["csrf"] ?? ""))) flash("err", "Invalid request. Please try again.");
     $action = $_POST["action"] ?? "";
-    $me = (int)$_SESSION["user_id"];
+    $me = $meId;
+    if ($me <= 0) flash("err", "Could not tell who is logged in. Please log in again.");
 
     // --- 0. Low-stock rule (buffer days + look-back window) ---
     if ($action === "settings") {
@@ -42,7 +88,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             $st->execute(["buffer_days", $b]);
             $st->execute(["sales_window_days", $w]);
         } catch (PDOException $e) {
-            flash("err", "Could not save. Did you create the shop_settings table?");
+            flash("err", "Could not save the rule. The shop_settings table is missing and could not be created.");
         }
         flash("ok", "Low-stock rule saved.");
     }
@@ -367,22 +413,21 @@ unset($_SESSION["flash"]);
 <aside class="sidebar">
   <div class="brand"><i></i>ABN88 Party Needs</div>
 
-  
   <div class="group">OVERVIEW</div>
   <a href="dashboard.php" class="unactive">Dashboard</a>
- 
+
   <div class="group">STORE</div>
   <a href="inventory.php" class="active">Inventory</a>
   <a href="sales.php" class="unactive">Sales (Store)</a>
- 
+
   <div class="group">CLIENT ORDERS</div>
   <a href="client_orders.php" class="unactive">Client Orders</a>
   <a href="order_catalog.php" class="unactive">Order Catalog</a>
- 
+
   <div class="group">MANAGEMENT</div>
   <a href="users.php" class="unactive">Users</a>
   <a href="reports.php" class="unactive">Reports</a>
- 
+
   <div class="group">ACCOUNT</div>
   <a href="profile.php" class="unactive">My Profile</a>
 
@@ -403,7 +448,6 @@ unset($_SESSION["flash"]);
   <div class="topbar">
     <input type="search" placeholder="Search anything...">
     <span class="spacer"></span>
-    <button class="btn">+ New Appointment</button>
     <div class="avatar"><?= strtoupper(substr($_SESSION["first_name"] ?? "U", 0, 1)) ?></div>
   </div>
 

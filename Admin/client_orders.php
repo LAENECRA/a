@@ -1,10 +1,283 @@
 <?php
-// UI ONLY: this page is NOT connected to the database and shows no information.
-// Only logged-in admins can open this page (the guard does not use the database).
-
-// (Del   ete the two lines below if you only want to preview the design.)
+// Client Orders - connected to the abn88_db database
 require __DIR__ . "/../auth/guard.php";
 require_role("admin");   // use "staff" for the staff portal
+
+date_default_timezone_set("Asia/Manila");
+
+// ----- DATABASE CONNECTION (this page connects by itself) -----
+$pdo = new PDO(
+    "mysql:host=127.0.0.1;dbname=abn88_db;charset=utf8mb4",
+    "root",   // XAMPP default user
+    "",       // XAMPP default password (put yours here if you set one)
+    [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]
+);
+$pdo->exec("SET time_zone = '+08:00'");   // so dates match Philippine time
+
+// ----- small helpers used by the page -----
+function h($v) { return htmlspecialchars((string)$v, ENT_QUOTES, "UTF-8"); }
+function peso($v) { return "₱" . number_format((float)$v, 2); }
+function label($v) { return ucwords(str_replace("_", " ", (string)$v)); }
+function show_date($d) { return $d ? date("M j, Y", strtotime($d)) : "-"; }
+
+// which status an order may move to next
+$STATUS_FLOW = [
+    "pending"          => ["confirmed", "cancelled"],
+    "confirmed"        => ["in_production", "cancelled"],
+    "in_production"    => ["ready_for_pickup", "cancelled"],
+    "ready_for_pickup" => ["completed", "cancelled"],
+    "completed"        => [],
+    "cancelled"        => [],
+];
+
+// ----- CSRF token (blocks fake forms from other websites) -----
+if (session_status() === PHP_SESSION_NONE) session_start();
+if (empty($_SESSION["csrf"])) {
+    $_SESSION["csrf"] = bin2hex(random_bytes(16));
+}
+
+// Who is logged in? Take the id from the session; if the login did not store one,
+// find the user in the database from the other session details.
+$meId = (int)($_SESSION["user_id"] ?? $_SESSION["id"] ?? 0);
+if ($meId <= 0) {
+    $st = $pdo->prepare(
+        "SELECT user_id FROM users
+         WHERE status = 'active' AND role IN ('admin','staff')
+           AND (username = :u OR email = :e OR (TRIM(first_name) = :f AND TRIM(last_name) = :l))
+         ORDER BY role = 'admin' DESC LIMIT 1"
+    );
+    $st->execute([
+        ":u" => (string)($_SESSION["username"] ?? "\0"),
+        ":e" => (string)($_SESSION["email"] ?? "\0"),
+        ":f" => trim((string)($_SESSION["first_name"] ?? "\0")),
+        ":l" => trim((string)($_SESSION["last_name"] ?? "\0")),
+    ]);
+    $meId = (int)$st->fetchColumn();
+    if ($meId > 0) $_SESSION["user_id"] = $meId;
+}
+
+// flash message left by the previous request (post -> redirect -> get)
+$flash = $_SESSION["flash"] ?? null;
+unset($_SESSION["flash"]);
+
+function go_back($type, $msg, $orderId = 0) {
+    $_SESSION["flash"] = [$type, $msg];
+    $url = strtok($_SERVER["REQUEST_URI"], "#");
+    if ($orderId > 0) $url .= "#order-" . $orderId;
+    header("Location: " . $url);
+    exit;
+}
+
+// =====================================================================
+//  POST: change an order's status  /  record a payment
+// =====================================================================
+if ($_SERVER["REQUEST_METHOD"] === "POST") {
+    if (!hash_equals($_SESSION["csrf"], (string)($_POST["csrf"] ?? ""))) {
+        go_back("err", "Session expired. Please try again.");
+    }
+    if ($meId <= 0) go_back("err", "Could not tell who is logged in. Please log in again.");
+
+    $action  = $_POST["action"] ?? "";
+    $orderId = (int)($_POST["order_id"] ?? 0);
+    if ($orderId <= 0) go_back("err", "Order not found.");
+
+    // ---------- CHANGE STATUS ----------
+    if ($action === "status") {
+        $new     = $_POST["new_status"] ?? "";
+        $remarks = mb_substr(trim($_POST["remarks"] ?? ""), 0, 255);
+        $remarks = $remarks === "" ? null : $remarks;
+
+        try {
+            $pdo->beginTransaction();
+            $st = $pdo->prepare("SELECT order_no, status FROM orders WHERE order_id = ? FOR UPDATE");
+            $st->execute([$orderId]);
+            $o = $st->fetch();
+            if (!$o) throw new RuntimeException("Order not found.");
+            if (!in_array($new, $STATUS_FLOW[$o["status"]] ?? [], true)) {
+                throw new RuntimeException("This order cannot move from " . label($o["status"]) . " to " . label($new) . ".");
+            }
+            if ($new === "cancelled" && $remarks === null) {
+                throw new RuntimeException("Please write a reason (remarks) to cancel an order.");
+            }
+
+            $pdo->prepare("UPDATE orders SET status = ? WHERE order_id = ?")->execute([$new, $orderId]);
+            $pdo->prepare(
+                "INSERT INTO order_status_history (order_id, old_status, new_status, changed_by, remarks)
+                 VALUES (?, ?, ?, ?, ?)"
+            )->execute([$orderId, $o["status"], $new, $meId, $remarks]);
+
+            $pdo->commit();
+            go_back("ok", "Order " . $o["order_no"] . " is now " . label($new) . ".", $orderId);
+        } catch (RuntimeException $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            go_back("err", $e->getMessage(), $orderId);
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            go_back("err", "Could not change the status. Please try again.", $orderId);
+        }
+    }
+
+    // ---------- RECORD A PAYMENT ----------
+    if ($action === "payment") {
+        $amount = round((float)($_POST["amount"] ?? 0), 2);
+        $method = $_POST["method"] ?? "cash";
+        if (!in_array($method, ["cash", "gcash", "bank_transfer", "other"], true)) $method = "cash";
+        $ref = mb_substr(trim($_POST["reference_no"] ?? ""), 0, 100);
+        $ref = $ref === "" ? null : $ref;
+
+        try {
+            $pdo->beginTransaction();
+            $st = $pdo->prepare("SELECT order_no, status, total_amount FROM orders WHERE order_id = ? FOR UPDATE");
+            $st->execute([$orderId]);
+            $o = $st->fetch();
+            if (!$o) throw new RuntimeException("Order not found.");
+            if ($o["status"] === "cancelled") throw new RuntimeException("A cancelled order cannot receive payments.");
+            if ($amount <= 0) throw new RuntimeException("Enter a payment amount.");
+
+            $st = $pdo->prepare("SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM payments WHERE order_id = ?");
+            $st->execute([$orderId]);
+            [$paidBefore, $countBefore] = $st->fetch(PDO::FETCH_NUM);
+            $balance = round((float)$o["total_amount"] - (float)$paidBefore, 2);
+
+            if ($balance <= 0) throw new RuntimeException("This order is already fully paid.");
+            if ($amount > $balance + 0.001) throw new RuntimeException("Amount is more than the balance of " . peso($balance) . ".");
+
+            $type = $amount >= $balance - 0.001 ? "full" : ((int)$countBefore === 0 ? "downpayment" : "partial");
+            $pdo->prepare(
+                "INSERT INTO payments (order_id, amount, method, reference_no, payment_type, received_by)
+                 VALUES (?, ?, ?, ?, ?, ?)"
+            )->execute([$orderId, $amount, $method, $ref, $type, $meId]);
+
+            $paidNow = round((float)$paidBefore + $amount, 2);
+            $payStatus = $paidNow >= (float)$o["total_amount"] - 0.001 ? "paid" : "partial";
+            $pdo->prepare("UPDATE orders SET payment_status = ? WHERE order_id = ?")->execute([$payStatus, $orderId]);
+
+            $pdo->commit();
+            go_back("ok", "Payment of " . peso($amount) . " saved for " . $o["order_no"] . ".", $orderId);
+        } catch (RuntimeException $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            go_back("err", $e->getMessage(), $orderId);
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            go_back("err", "Could not save the payment. Please try again.", $orderId);
+        }
+    }
+
+    go_back("err", "Unknown action.");
+}
+
+// =====================================================================
+//  GET: filters, stats, orders and their details
+// =====================================================================
+$isDate = function ($d) { return preg_match('/^\d{4}-\d{2}-\d{2}$/', $d) === 1; };
+
+$fFrom = $_GET["from"] ?? "";
+$fTo   = $_GET["to"]   ?? "";
+if (!$isDate($fFrom)) $fFrom = "";
+if (!$isDate($fTo))   $fTo   = "";
+
+$fStatus = $_GET["status"] ?? "";
+if (!isset($STATUS_FLOW[$fStatus])) $fStatus = "";
+$fPay = $_GET["payment"] ?? "";
+if (!in_array($fPay, ["unpaid", "partial", "paid"], true)) $fPay = "";
+$q = trim($_GET["q"] ?? "");
+
+// ----- the 4 stat cards (all orders, not affected by the filters) -----
+$weekStart = date("Y-m-d", strtotime("monday this week"));
+$weekEnd   = date("Y-m-d", strtotime("sunday this week"));
+$st = $pdo->prepare(
+    "SELECT
+        SUM(status = 'pending') AS pending,
+        SUM(payment_status IN ('unpaid','partial') AND status <> 'cancelled') AS unpaid,
+        SUM(pickup_date BETWEEN ? AND ? AND status <> 'cancelled') AS pickups,
+        SUM(status = 'completed') AS done
+     FROM orders"
+);
+$st->execute([$weekStart, $weekEnd]);
+$s = $st->fetch();
+$stats = [
+    "pending" => (int)$s["pending"],
+    "unpaid"  => (int)$s["unpaid"],
+    "pickups" => (int)$s["pickups"],
+    "done"    => (int)$s["done"],
+];
+
+// ----- the orders table (latest 100) -----
+$where = "1=1";
+$params = [];
+if ($fFrom !== "") { $where .= " AND o.event_date >= ?"; $params[] = $fFrom; }
+if ($fTo   !== "") { $where .= " AND o.event_date <= ?"; $params[] = $fTo; }
+if ($fStatus !== "") { $where .= " AND o.status = ?"; $params[] = $fStatus; }
+if ($fPay    !== "") { $where .= " AND o.payment_status = ?"; $params[] = $fPay; }
+if ($q !== "") {
+    $where .= " AND (o.order_no LIKE ? OR o.event_type LIKE ? OR o.customer_name LIKE ?
+                     OR CONCAT(c.first_name, ' ', c.last_name) LIKE ?)";
+    $like = "%$q%";
+    array_push($params, $like, $like, $like, $like);
+}
+
+$st = $pdo->prepare(
+    "SELECT o.*,
+            COALESCE(NULLIF(TRIM(CONCAT(c.first_name, ' ', c.last_name)), ''), o.customer_name, 'Walk-in') AS client_name,
+            COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id = o.order_id), 0) AS paid
+     FROM orders o
+     LEFT JOIN users c ON c.user_id = o.client_id
+     WHERE $where
+     ORDER BY o.created_at DESC, o.order_id DESC
+     LIMIT 100"
+);
+$st->execute($params);
+$orders = $st->fetchAll();
+
+// ----- details of each order: items, options, payments, status history -----
+$itemsByOrder = $optionsByItem = $paymentsByOrder = $historyByOrder = [];
+if ($orders) {
+    $ids = array_column($orders, "order_id");
+    $in  = implode(",", array_fill(0, count($ids), "?"));
+
+    $st = $pdo->prepare(
+        "SELECT oi.*, oc.name, oc.item_type
+         FROM order_items oi
+         JOIN order_catalog oc ON oc.catalog_id = oi.catalog_id
+         WHERE oi.order_id IN ($in)
+         ORDER BY oi.order_item_id"
+    );
+    $st->execute($ids);
+    $itemIds = [];
+    foreach ($st->fetchAll() as $it) {
+        $itemsByOrder[$it["order_id"]][] = $it;
+        $itemIds[] = $it["order_item_id"];
+    }
+
+    if ($itemIds) {
+        $inItems = implode(",", array_fill(0, count($itemIds), "?"));
+        $st = $pdo->prepare("SELECT * FROM order_item_options WHERE order_item_id IN ($inItems) ORDER BY item_option_id");
+        $st->execute($itemIds);
+        foreach ($st->fetchAll() as $op) $optionsByItem[$op["order_item_id"]][] = $op;
+    }
+
+    $st = $pdo->prepare(
+        "SELECT p.*, CONCAT(u.first_name, ' ', u.last_name) AS receiver
+         FROM payments p LEFT JOIN users u ON u.user_id = p.received_by
+         WHERE p.order_id IN ($in)
+         ORDER BY p.paid_at, p.payment_id"
+    );
+    $st->execute($ids);
+    foreach ($st->fetchAll() as $pay) $paymentsByOrder[$pay["order_id"]][] = $pay;
+
+    $st = $pdo->prepare(
+        "SELECT hs.*, CONCAT(u.first_name, ' ', u.last_name) AS changer
+         FROM order_status_history hs JOIN users u ON u.user_id = hs.changed_by
+         WHERE hs.order_id IN ($in)
+         ORDER BY hs.changed_at DESC, hs.history_id DESC"
+    );
+    $st->execute($ids);
+    foreach ($st->fetchAll() as $hs) $historyByOrder[$hs["order_id"]][] = $hs;
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -66,41 +339,10 @@ require_role("admin");   // use "staff" for the staff portal
   .welcome { color: var(--muted); margin: 0 0 20px; }
 
   .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 16px; }
-  .stat { padding-bottom: 0; overflow: hidden; position: relative; }
+  .stat { position: relative; }
   .stat small { color: var(--muted); }
   .stat .value { font-size: 22px; font-weight: 700; margin: 4px 0 6px; }
   .stat .icon { position: absolute; right: 16px; top: 16px; width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; font-size: 15px; }
-  .up { color: var(--green); font-size: 12px; font-weight: 600; }
-  .spark { display: block; width: calc(100% + 36px); height: 36px; margin: 8px -18px 0; }
-
-  .row { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 16px; }
-
-  /* ===== PATIENT VISITS CHART ===== */
-  #chart { width: 100%; height: auto; display: block; }
-  .key { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 6px; }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
-
-  /* ===== DEPARTMENT DONUT (change the % numbers to change the slices) ===== */
-  .donut-box { position: relative; width: 150px; height: 150px; margin: 0 auto 16px; }
-  .donut {
-    width: 100%; height: 100%; border-radius: 50%;
-    background: conic-gradient(var(--accent) 0 35%, var(--teal) 35% 55%, var(--green) 55% 73%, var(--purple) 73% 88%, var(--amber) 88% 100%);
-    -webkit-mask: radial-gradient(circle, transparent 56%, #000 57%);
-            mask: radial-gradient(circle, transparent 56%, #000 57%);
-  }
-  .center { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
-  .center b { font-size: 20px; }
-  .center small { color: var(--muted); font-size: 11px; }
-  .legend div { display: flex; justify-content: space-between; padding: 4px 0; }
-
-  /* ===== LISTS (appointments + activity) ===== */
-  .item { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border); }
-  .item:first-of-type { border-top: 0; }
-  .item .time { width: 64px; font-weight: 600; }
-  .item small { display: block; color: var(--muted); }
-  .item .tag { margin-left: auto; font-size: 11px; padding: 3px 9px; border-radius: 10px; background: var(--soft); color: var(--accent-text); }
-  .item .tag.ok { background: #dcf5e5; color: var(--green); }
-  .pulse { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 
   /* ===== PAGE ADDITIONS (same colours, only new parts) ===== */
   .filters { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
@@ -109,26 +351,49 @@ require_role("admin");   // use "staff" for the staff portal
   .filters input[type="search"] { flex: 1; min-width: 140px; }
   input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--soft); }
   .btn.ghost { background: var(--soft); color: var(--accent-text); }
+  .btn.small { height: 28px; padding: 0 10px; font-size: 12px; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; }
   th { text-align: left; font-size: 11px; color: var(--muted); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
   td { padding: 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .num { text-align: right; white-space: nowrap; }
+  th.num { text-align: right; }
   .empty { text-align: center; color: var(--muted); padding: 22px 0; }
-  .col { display: grid; gap: 16px; align-content: start; min-width: 0; }
-  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-  .mini { margin: 10px 0 0; font-size: 12px; color: var(--muted); font-weight: 600; }
+  .row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; }
+  .mini { margin: 0 0 8px; font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .4px; }
   .form { display: grid; gap: 10px; }
   .form label { font-size: 12px; font-weight: 600; margin-bottom: -4px; }
   .form input, .form select, .form textarea { width: 100%; }
-  .form input[type="checkbox"] { width: auto; height: auto; }
-  .check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .two > div { display: grid; gap: 4px; }
+
+  /* order status pills */
+  .pill { font-size: 11px; padding: 3px 9px; border-radius: 10px; white-space: nowrap; background: var(--soft); color: var(--accent-text); }
+  .pill.pending, .pill.partial { background: #fdf0d5; color: #b7791f; }
+  .pill.confirmed { background: #d9f2ef; color: var(--teal); }
+  .pill.in_production { background: #ece9fd; color: #6a5bd8; }
+  .pill.ready_for_pickup { background: var(--soft); color: var(--accent-text); }
+  .pill.completed, .pill.paid { background: #dcf5e5; color: var(--green); }
+  .pill.cancelled, .pill.unpaid { background: #fde8e8; color: #c0392b; }
+
+  /* order details row */
+  tr.detail { display: none; }
+  tr.detail.open { display: table-row; }
+  tr.detail > td { background: var(--page-bg); padding: 16px; }
+  .box { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+  .list-line { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border); }
+  .list-line:first-of-type { border-top: 0; }
+  .list-line small, .muted { display: block; color: var(--muted); font-size: 11px; }
+  .gap { display: grid; gap: 12px; align-content: start; }
+  .flash { padding: 10px 14px; border-radius: 10px; margin-bottom: 16px; font-weight: 600; }
+  .flash.ok  { background: #dcf5e5; color: var(--green); }
+  .flash.err { background: #fde8e8; color: #c0392b; }
+
   @media (max-width: 1000px) { .row3 { grid-template-columns: 1fr; } }
   @media print { .sidebar, .topbar, .filters { display: none; } body { background: #fff; } }
 
   /* ===== SMALL SCREENS ===== */
-  @media (max-width: 1000px) { .stats { grid-template-columns: 1fr 1fr; } .row { grid-template-columns: 1fr; } }
+  @media (max-width: 1000px) { .stats { grid-template-columns: 1fr 1fr; } }
   @media (max-width: 760px)  { .sidebar { display: none; } .topbar input { width: 140px; } }
 </style>
 </head>
@@ -138,22 +403,21 @@ require_role("admin");   // use "staff" for the staff portal
 <aside class="sidebar">
   <div class="brand"><i></i>ABN88 Party Needs</div>
 
-  
   <div class="group">OVERVIEW</div>
   <a href="dashboard.php" class="unactive">Dashboard</a>
- 
+
   <div class="group">STORE</div>
   <a href="inventory.php" class="unactive">Inventory</a>
   <a href="sales.php" class="unactive">Sales (Store)</a>
- 
+
   <div class="group">CLIENT ORDERS</div>
   <a href="client_orders.php" class="active">Client Orders</a>
   <a href="order_catalog.php" class="unactive">Order Catalog</a>
- 
+
   <div class="group">MANAGEMENT</div>
   <a href="users.php" class="unactive">Users</a>
   <a href="reports.php" class="unactive">Reports</a>
- 
+
   <div class="group">ACCOUNT</div>
   <a href="profile.php" class="unactive">My Profile</a>
 
@@ -174,37 +438,202 @@ require_role("admin");   // use "staff" for the staff portal
   <div class="topbar">
     <input type="search" placeholder="Search anything...">
     <span class="spacer"></span>
-    <button class="btn">+ New Appointment</button>
     <div class="avatar"><?= strtoupper(substr($_SESSION["first_name"] ?? "U", 0, 1)) ?></div>
   </div>
 
-  <!-- UI ONLY: nothing on this page is connected to the database, and no information is shown -->
   <div class="content">
     <h1>Client Orders</h1>
     <p class="welcome">Custom orders placed by clients: souvenirs, tarpaulins and invitations.</p>
 
+    <?php if ($flash): ?>
+      <div class="flash <?= h($flash[0]) ?>"><?= h($flash[1]) ?></div>
+    <?php endif; ?>
+
+    <!-- ===== STAT CARDS ===== -->
     <div class="stats">
-      <div class="card stat"><small>Pending Orders</small><div class="value">0</div><span class="icon" style="background:#fdf0d5">⏳</span></div>
-      <div class="card stat"><small>Unpaid / Partial</small><div class="value">0</div><span class="icon" style="background:#fde8e8">💳</span></div>
-      <div class="card stat"><small>Pickups This Week</small><div class="value">0</div><span class="icon" style="background:#d9f2ef">📅</span></div>
-      <div class="card stat"><small>Completed</small><div class="value">0</div><span class="icon" style="background:#dcf5e5">✅</span></div>
+      <div class="card stat"><small>Pending Orders</small><div class="value"><?= $stats["pending"] ?></div><span class="icon" style="background:#fdf0d5">⏳</span></div>
+      <div class="card stat"><small>Unpaid / Partial</small><div class="value"><?= $stats["unpaid"] ?></div><span class="icon" style="background:#fde8e8">💳</span></div>
+      <div class="card stat"><small>Pickups This Week</small><div class="value"><?= $stats["pickups"] ?></div><span class="icon" style="background:#d9f2ef">📅</span></div>
+      <div class="card stat"><small>Completed</small><div class="value"><?= $stats["done"] ?></div><span class="icon" style="background:#dcf5e5">✅</span></div>
     </div>
 
     <div class="card">
-      <h3>Orders</h3><p class="sub">Open an order to see its items, chosen options, payments and status history</p>
+      <h3>Orders</h3><p class="sub">Open an order to see its items, chosen options, payments and status history · latest 100</p>
 
-      <form class="filters" onsubmit="return false">
-        <input type="date" aria-label="Event date from"> <input type="date" aria-label="Event date to">
-        <select><option>All status</option><option>Pending</option><option>Completed</option></select>
-        <select><option>All payments</option><option>Unpaid</option><option>Partial</option><option>Paid</option><option>Refunded</option></select>
-        <input type="search" placeholder="Order no, client or event type...">
+      <form class="filters" method="get">
+        <input type="date" name="from" value="<?= h($fFrom) ?>" aria-label="Event date from">
+        <input type="date" name="to" value="<?= h($fTo) ?>" aria-label="Event date to">
+        <select name="status">
+          <option value="">All status</option>
+          <?php foreach (array_keys($STATUS_FLOW) as $s): ?>
+            <option value="<?= h($s) ?>" <?= $fStatus === $s ? "selected" : "" ?>><?= h(label($s)) ?></option>
+          <?php endforeach; ?>
+        </select>
+        <select name="payment">
+          <option value="">All payments</option>
+          <option value="unpaid"  <?= $fPay === "unpaid"  ? "selected" : "" ?>>Unpaid</option>
+          <option value="partial" <?= $fPay === "partial" ? "selected" : "" ?>>Partial</option>
+          <option value="paid"    <?= $fPay === "paid"    ? "selected" : "" ?>>Paid</option>
+        </select>
+        <input type="search" name="q" value="<?= h($q) ?>" placeholder="Order no, client or event type...">
         <button class="btn ghost" type="submit">Filter</button>
       </form>
 
-      <div class="table-wrap"><table><thead><tr><th>Order No</th><th>Client</th><th>Event</th><th>Event date</th><th>Pickup date</th><th>Total</th><th>Payment</th><th>Status</th><th></th></tr></thead><tbody><tr><td colspan="9" class="empty">No client orders yet.</td></tr></tbody></table></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Order No</th><th>Client</th><th>Event</th><th>Event date</th><th>Pickup date</th><th class="num">Total</th><th>Payment</th><th>Status</th><th></th></tr>
+          </thead>
+          <tbody>
+            <?php foreach ($orders as $o):
+              $oid     = (int)$o["order_id"];
+              $balance = max(0, round((float)$o["total_amount"] - (float)$o["paid"], 2));
+              $next    = $STATUS_FLOW[$o["status"]] ?? [];
+            ?>
+              <tr>
+                <td><b><?= h($o["order_no"]) ?></b><small class="muted"><?= h(label($o["order_source"])) ?></small></td>
+                <td><?= h($o["client_name"]) ?></td>
+                <td><?= h($o["event_type"] ?: "-") ?></td>
+                <td><?= h(show_date($o["event_date"])) ?></td>
+                <td><?= h(show_date($o["pickup_date"])) ?></td>
+                <td class="num"><?= peso($o["total_amount"]) ?></td>
+                <td><span class="pill <?= h($o["payment_status"]) ?>"><?= h(label($o["payment_status"])) ?></span></td>
+                <td><span class="pill <?= h($o["status"]) ?>"><?= h(label($o["status"])) ?></span></td>
+                <td><button type="button" class="btn ghost small toggle" data-target="order-<?= $oid ?>">Open</button></td>
+              </tr>
+
+              <!-- details of this order -->
+              <tr class="detail" id="order-<?= $oid ?>">
+                <td colspan="9">
+                  <div class="row3">
+
+                    <!-- items and chosen options -->
+                    <div class="box">
+                      <p class="mini">Items</p>
+                      <?php foreach ($itemsByOrder[$oid] ?? [] as $it): ?>
+                        <div class="list-line">
+                          <span>
+                            <?= (int)$it["quantity"] ?> × <?= h($it["name"]) ?>
+                            <small><?= h(label($it["item_type"])) ?> · <?= peso($it["unit_price"]) ?> each</small>
+                            <?php foreach ($optionsByItem[$it["order_item_id"]] ?? [] as $op): ?>
+                              <small><?= h($op["option_name"]) ?>: <?= h($op["option_value"]) ?><?= (float)$op["price_adjustment"] != 0 ? " (" . peso($op["price_adjustment"]) . ")" : "" ?></small>
+                            <?php endforeach; ?>
+                            <?php if ($it["custom_text"]): ?><small>Text: <?= h($it["custom_text"]) ?></small><?php endif; ?>
+                            <?php if ($it["design_notes"]): ?><small>Design notes: <?= h($it["design_notes"]) ?></small><?php endif; ?>
+                            <?php if ($it["design_file"]): ?><small>Design file: <?= h($it["design_file"]) ?></small><?php endif; ?>
+                          </span>
+                          <b><?= peso($it["subtotal"]) ?></b>
+                        </div>
+                      <?php endforeach; ?>
+                      <?php if (empty($itemsByOrder[$oid])): ?><div class="muted">No items.</div><?php endif; ?>
+                      <?php if ($o["notes"]): ?><p class="muted" style="margin-top:10px">Notes: <?= h($o["notes"]) ?></p><?php endif; ?>
+                    </div>
+
+                    <!-- payments -->
+                    <div class="gap">
+                      <div class="box">
+                        <p class="mini">Payments</p>
+                        <?php foreach ($paymentsByOrder[$oid] ?? [] as $pay): ?>
+                          <div class="list-line">
+                            <span>
+                              <?= h(label($pay["payment_type"])) ?> · <?= h(label($pay["method"])) ?>
+                              <small><?= h(date("M j, g:i A", strtotime($pay["paid_at"]))) ?><?= $pay["receiver"] ? " · " . h($pay["receiver"]) : "" ?><?= $pay["reference_no"] ? " · Ref " . h($pay["reference_no"]) : "" ?></small>
+                            </span>
+                            <b><?= peso($pay["amount"]) ?></b>
+                          </div>
+                        <?php endforeach; ?>
+                        <?php if (empty($paymentsByOrder[$oid])): ?><div class="muted">No payments yet.</div><?php endif; ?>
+                        <div class="list-line"><span>Paid</span><b><?= peso($o["paid"]) ?></b></div>
+                        <div class="list-line"><span>Balance</span><b><?= peso($balance) ?></b></div>
+                      </div>
+
+                      <?php if ($balance > 0 && $o["status"] !== "cancelled"): ?>
+                      <form class="form box" method="post">
+                        <input type="hidden" name="csrf" value="<?= h($_SESSION["csrf"]) ?>">
+                        <input type="hidden" name="action" value="payment">
+                        <input type="hidden" name="order_id" value="<?= $oid ?>">
+                        <p class="mini">Record payment</p>
+                        <div class="two">
+                          <div><label>Amount</label><input type="number" name="amount" min="0.01" max="<?= h($balance) ?>" step="0.01" value="<?= h($balance) ?>" required></div>
+                          <div><label>Method</label>
+                            <select name="method">
+                              <option value="cash">Cash</option>
+                              <option value="gcash">GCash</option>
+                              <option value="bank_transfer">Bank transfer</option>
+                              <option value="other">Other</option>
+                            </select></div>
+                        </div>
+                        <label>Reference no (optional)</label>
+                        <input type="text" name="reference_no" maxlength="100">
+                        <button class="btn small" type="submit">Save payment</button>
+                      </form>
+                      <?php endif; ?>
+                    </div>
+
+                    <!-- status history and change -->
+                    <div class="gap">
+                      <div class="box">
+                        <p class="mini">Status history</p>
+                        <?php foreach ($historyByOrder[$oid] ?? [] as $hs): ?>
+                          <div class="list-line">
+                            <span>
+                              <?= $hs["old_status"] ? h(label($hs["old_status"])) . " → " : "" ?><b><?= h(label($hs["new_status"])) ?></b>
+                              <small><?= h($hs["changer"]) ?><?= $hs["remarks"] ? " · " . h($hs["remarks"]) : "" ?></small>
+                            </span>
+                            <small><?= h(date("M j, g:i A", strtotime($hs["changed_at"]))) ?></small>
+                          </div>
+                        <?php endforeach; ?>
+                        <?php if (empty($historyByOrder[$oid])): ?><div class="muted">No status changes yet.</div><?php endif; ?>
+                      </div>
+
+                      <?php if ($next): ?>
+                      <form class="form box" method="post">
+                        <input type="hidden" name="csrf" value="<?= h($_SESSION["csrf"]) ?>">
+                        <input type="hidden" name="action" value="status">
+                        <input type="hidden" name="order_id" value="<?= $oid ?>">
+                        <p class="mini">Change status</p>
+                        <select name="new_status">
+                          <?php foreach ($next as $n): ?>
+                            <option value="<?= h($n) ?>"><?= h(label($n)) ?></option>
+                          <?php endforeach; ?>
+                        </select>
+                        <label>Remarks (required to cancel)</label>
+                        <textarea name="remarks" maxlength="255"></textarea>
+                        <button class="btn small" type="submit">Update status</button>
+                      </form>
+                      <?php endif; ?>
+                    </div>
+
+                  </div>
+                </td>
+              </tr>
+            <?php endforeach; ?>
+            <?php if (!$orders): ?>
+              <tr><td colspan="9" class="empty">No client orders found.</td></tr>
+            <?php endif; ?>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 </div>
+
+<script>
+  // ===== open / close the details row of an order =====
+  function toggleOrder(id, forceOpen) {
+    var row = document.getElementById(id);
+    if (!row) return;
+    var open = forceOpen === true ? true : !row.classList.contains("open");
+    row.classList.toggle("open", open);
+    var btn = document.querySelector('.toggle[data-target="' + id + '"]');
+    if (btn) btn.textContent = open ? "Close" : "Open";
+  }
+  document.querySelectorAll(".toggle").forEach(function (b) {
+    b.addEventListener("click", function () { toggleOrder(b.dataset.target); });
+  });
+  // after saving, the page comes back with #order-ID: open that order again
+  if (location.hash.indexOf("#order-") === 0) toggleOrder(location.hash.slice(1), true);
+</script>
 
 </body>
 </html>
