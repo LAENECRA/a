@@ -1,0 +1,181 @@
+<?php
+require __DIR__ . "/../auth/guard.php";
+require_role("staff");
+$db = new PDO("mysql:host=localhost;dbname=abn88_db;charset=utf8mb4", "root", "", [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+function h($v) { return htmlspecialchars((string)$v, ENT_QUOTES, "UTF-8"); }
+function peso($v) { return "₱" . number_format((float)$v, 2); }
+if (empty($_SESSION["csrf"]) || $_SESSION["csrf"] === "ui-only") $_SESSION["csrf"] = bin2hex(random_bytes(16));
+$post = $_SERVER["REQUEST_METHOD"] === "POST";
+if ($post && !hash_equals($_SESSION["csrf"], (string)($_POST["csrf"] ?? ""))) exit("Please reload the page and try again.");
+$statuses = ["pending","confirmed","in_production","ready_for_pickup","completed","cancelled"];
+if ($post && in_array($_POST["status"] ?? "", $statuses, true)) {
+    $db->prepare("UPDATE orders SET status = ? WHERE order_id = ?")->execute([$_POST["status"], (int)$_POST["order_id"]]);
+    header("Location: client_orders.php"); exit;
+}
+$rows = $db->query("SELECT o.*, COALESCE(CONCAT(u.first_name,' ',u.last_name), o.customer_name) client,
+  (SELECT GROUP_CONCAT(CONCAT(c.name,' x',i.quantity) SEPARATOR ', ') FROM order_items i JOIN order_catalog c USING (catalog_id) WHERE i.order_id = o.order_id) items
+  FROM orders o LEFT JOIN users u ON u.user_id = o.client_id ORDER BY o.created_at DESC")->fetchAll();
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client Orders</title>
+<style>
+  /* ===== CHANGE THESE TO RESTYLE THE WHOLE PAGE ===== */
+  :root {
+    --sidebar-bg: #fff8f6;   /* left menu */
+    --page-bg:    #fffaf9;
+    --card-bg:    #ffffff;
+    --accent:     #e5533d;   /* main accent: buttons, active menu, chart */
+    --accent-text:#e5533d;   /* text on the light tint (same as the accent in this design) */
+    --teal:       #0d9488;
+    --green:      #16a34a;
+    --purple:     #8b7cf6;
+    --amber:      #f5a623;
+    --text:       #1c1412;
+    --muted:      #7a6e6a;
+    --border:     #f1e5e2;
+    --soft:       #fdeae6;   /* light tint of the accent */
+    --radius:     14px;
+    --font:       system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+
+  /* ===== LAYOUT ===== */
+  * { box-sizing: border-box; }
+  body { margin: 0; display: flex; min-height: 100vh; background: var(--page-bg); color: var(--text); font-family: var(--font); font-size: 13px; }
+  .main { flex: 1; min-width: 0; }
+  .content { padding: 24px; }
+
+  /* ===== SIDEBAR ===== */
+  .sidebar { width: 210px; background: var(--sidebar-bg); border-right: 1px solid var(--border); padding: 14px 12px; flex-shrink: 0; position: sticky; top: 0; height: 100vh; overflow-y: auto; display: flex; flex-direction: column; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; padding: 0 6px 14px; }
+  .brand i { width: 32px; height: 32px; border-radius: 8px; background: var(--accent); display: block; }
+  .group { font-size: 10px; letter-spacing: .8px; color: var(--muted); padding: 14px 8px 6px; }
+  .sidebar a { display: flex; justify-content: space-between; padding: 9px 10px; border-radius: 8px; color: var(--text); text-decoration: none; }
+  .sidebar a:hover { background: var(--soft); }
+  .sidebar a.active { background: var(--soft); color: var(--accent-text); font-weight: 600; }
+  .badge { background: var(--soft); color: var(--accent-text); border-radius: 10px; padding: 0 7px; font-size: 11px; }
+  .me { margin-top: auto; display: flex; align-items: center; gap: 10px; padding: 14px 6px 0; border-top: 1px solid var(--border); }
+  .me small { display: block; color: var(--muted); font-size: 11px; }
+  .me a { margin-left: auto; padding: 4px 8px; }
+
+  /* ===== TOP BAR ===== */
+  .topbar { height: 56px; background: var(--card-bg); border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; padding: 0 24px; }
+  .topbar input { width: 260px; height: 34px; border: 1px solid var(--border); background: var(--page-bg); border-radius: 8px; padding: 0 12px; font: inherit; }
+  .spacer { margin-left: auto; }
+  .btn { height: 34px; padding: 0 14px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+  .avatar { width: 32px; height: 32px; border-radius: 50%; background: var(--soft); color: var(--accent-text); display: grid; place-items: center; font-weight: 700; font-size: 11px; flex-shrink: 0; }
+
+  /* ===== CARDS ===== */
+  .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; }
+  .card h3 { margin: 0 0 2px; font-size: 14px; }
+  .card .sub { color: var(--muted); font-size: 12px; margin: 0 0 14px; }
+  h1 { margin: 0 0 4px; font-size: 24px; }
+  .welcome { color: var(--muted); margin: 0 0 20px; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 16px; }
+  .stat { position: relative; }
+  .stat small { color: var(--muted); }
+  .stat .value { font-size: 22px; font-weight: 700; margin: 4px 0 2px; }
+  .stat .icon { position: absolute; right: 16px; top: 16px; width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; font-size: 15px; }
+
+  .row { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .col { display: grid; gap: 16px; align-content: start; min-width: 0; }
+
+  /* ===== SALES PAGE ADDITIONS (same colours, only new parts) ===== */
+  .filters { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+  .filters input, .filters select, .form input, .form select { height: 34px; border: 1px solid var(--border); background: #fff; border-radius: 8px; padding: 0 10px; font: inherit; color: var(--text); }
+  .filters input[type="search"] { flex: 1; min-width: 140px; }
+  input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--soft); }
+  .btn.ghost { background: var(--soft); color: var(--accent-text); }
+  .btn.small { height: 28px; padding: 0 10px; font-size: 12px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 11px; color: var(--muted); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  td small { display: block; color: var(--muted); font-size: 11px; }
+  .num { text-align: right; white-space: nowrap; }
+  th.num { text-align: right; }
+  .pill { font-size: 11px; padding: 3px 9px; border-radius: 10px; white-space: nowrap; text-transform: capitalize; }
+  .pill.completed { background: #dcf5e5; color: var(--green); }
+  .pill.voided { background: #fde8e8; color: #c0392b; }
+  .empty { text-align: center; color: var(--muted); padding: 24px 0; }
+  details summary { cursor: pointer; font-weight: 600; }
+  .lineitems { margin-top: 6px; color: var(--muted); font-size: 12px; }
+  .lineitems div { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; }
+  .form { display: grid; gap: 10px; }
+  .form label { font-size: 12px; font-weight: 600; margin-bottom: -4px; }
+  .form input, .form select { width: 100%; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .two > div { display: grid; gap: 4px; }
+  .line { display: grid; grid-template-columns: 1fr 62px 78px 26px; gap: 6px; align-items: center; }
+  .line .lt { text-align: right; font-weight: 600; font-size: 12px; }
+  .line .x { border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; }
+  #lines .line:first-child .x { visibility: hidden; }
+  .totals { display: flex; justify-content: space-between; font-size: 14px; }
+  .flash { padding: 10px 14px; border-radius: 10px; margin-bottom: 16px; font-weight: 600; }
+  .flash.ok  { background: #dcf5e5; color: var(--green); }
+  .flash.err { background: #fde8e8; color: #c0392b; }
+
+  /* ===== SMALL SCREENS ===== */
+  @media (max-width: 1000px) { .stats { grid-template-columns: 1fr 1fr; } .row { grid-template-columns: 1fr; } }
+  @media (max-width: 760px)  { .sidebar { display: none; } .topbar input { width: 140px; } }
+</style>
+</head>
+<body>
+
+<!-- ===== SIDEBAR ===== -->
+<aside class="sidebar">
+  <div class="brand"><i></i>ABN88 Party Needs</div>
+
+  <div class="group">OVERVIEW</div>
+  <a href="dashboard.php" class="unactive">Dashboard</a>
+
+  <div class="group">STORE</div>
+  <a href="sales.php" class="unactive">Sales (Store)</a>
+
+  <div class="group">CLIENT ORDERS</div>
+  <a href="client_orders.php" class="active">Client Orders</a>
+  <a href="order_catalog.php" class="unactive">Order Catalog</a>
+
+  <div class="group">ACCOUNT</div>
+  <a href="profile.php" class="unactive">My Profile</a>
+
+  <!-- logged-in user (comes from the PHP session) -->
+  <div class="me">
+    <div class="avatar"><?= strtoupper(substr($_SESSION["first_name"] ?? "U", 0, 1)) ?></div>
+    <div>
+      <?= htmlspecialchars(($_SESSION["first_name"] ?? "User") . " " . ($_SESSION["last_name"] ?? "")) ?>
+      <small><?= htmlspecialchars(ucfirst($_SESSION["role"] ?? "")) ?></small>
+    </div>
+    <a href="../auth/logout.php" title="Log out">⎋</a>
+  </div>
+</aside>
+
+<div class="main">
+
+  <!-- ===== TOP BAR ===== -->
+  <div class="topbar">
+    <input type="search" placeholder="Search anything...">
+    <span class="spacer"></span>
+    <a class="btn" href="sales.php" style="display:inline-flex;align-items:center;text-decoration:none">+ New Sale</a>
+    <div class="avatar"><?= strtoupper(substr($_SESSION["first_name"] ?? "U", 0, 1)) ?></div>
+  </div>
+
+  <div class="content">
+<h1>Client Orders</h1>
+<div class="card"><div class="table-wrap"><table>
+<tr><th>Order No.</th><th>Client</th><th>Items</th><th>Pick-up</th><th>Total</th><th>Payment</th><th>Status</th></tr>
+<?php foreach ($rows as $r): ?><tr>
+<td><?= h($r["order_no"]) ?></td><td><?= h($r["client"]) ?></td><td><?= h($r["items"]) ?></td><td><?= h($r["pickup_date"] ?: "-") ?></td>
+<td><?= peso($r["total_amount"]) ?></td><td><?= h(ucfirst($r["payment_status"])) ?></td>
+<td><form method="post" class="filters" style="margin:0"><input type="hidden" name="csrf" value="<?= h($_SESSION["csrf"]) ?>"><input type="hidden" name="order_id" value="<?= (int)$r["order_id"] ?>">
+<select name="status"><?php foreach ($statuses as $s): ?><option value="<?= $s ?>" <?= $r["status"] === $s ? "selected" : "" ?>><?= ucwords(str_replace("_"," ",$s)) ?></option><?php endforeach; ?></select>
+<button class="btn small">Update</button></form></td></tr><?php endforeach; ?>
+<?php if (!$rows): ?><tr><td colspan="7" class="empty">No client orders yet.</td></tr><?php endif; ?>
+</table></div></div>
+</div></div>
+</body></html>
